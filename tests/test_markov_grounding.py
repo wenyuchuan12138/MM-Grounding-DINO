@@ -1,0 +1,233 @@
+"""Unit and integration tests for Markov-Grounding-DINO (Route 3 + Route 2)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from src.backbone.llmdet_extractor import DecoderTrajectory, LLMDetBackboneExtractor
+from src.markov_decoder.amc_decoder import AMCDecoder, compute_layer_dynamics
+from src.markov_decoder.losses import AMCDecoderLoss
+from src.markov_temporal.visibility_hmm import MultiTrackHMMManager, VisibilityConditionedHMM
+from src.pomdp_router.router import ActionType, POMDPActiveRouter
+from src.utils.datasets import YoloDetectionDataset
+
+
+def _make_synthetic_trajectory(
+    bsz: int = 2,
+    num_layers: int = 6,
+    num_queries: int = 32,
+    text_len: int = 12,
+    d_model: int = 256,
+) -> DecoderTrajectory:
+    torch.manual_seed(0)
+    init_ref = torch.rand(bsz, num_queries, 4).clamp(0.05, 0.95)
+    init_ref[..., 2:] = init_ref[..., 2:].clamp(0.02, 0.4)
+
+    # Simulate progressive box refinement across 6 layers
+    layer_boxes = []
+    cur = init_ref
+    for l in range(num_layers):
+        cur = (cur + 0.02 * torch.randn_like(cur) / (l + 1)).clamp(0.02, 0.98)
+        layer_boxes.append(cur)
+    layer_boxes_t = torch.stack(layer_boxes, dim=1)
+
+    layer_logits = torch.randn(bsz, num_layers, num_queries, text_len)
+    layer_hidden = torch.randn(bsz, num_layers, num_queries, d_model)
+    token_mask = torch.ones(bsz, text_len, dtype=torch.bool)
+    token_mask[:, -2:] = False
+
+    return DecoderTrajectory(
+        layer_logits=layer_logits,
+        layer_boxes=layer_boxes_t,
+        layer_hidden_states=layer_hidden,
+        init_reference_points=init_ref,
+        text_token_mask=token_mask,
+    )
+
+
+def test_amc_decoder_halting_observability_and_param_budget() -> None:
+    traj = _make_synthetic_trajectory(bsz=2, num_layers=6, num_queries=32, text_len=12, d_model=256)
+    amc = AMCDecoder(d_model=256, hidden_dim=64, enable_transient_refiner=True, refiner_hidden_dim=128)
+
+    trainable_params = sum(p.numel() for p in amc.parameters() if p.requires_grad)
+    assert trainable_params < 500_000, f"Expected lightweight < 0.5M params, got {trainable_params}"
+
+    out = amc(traj)
+    assert out.final_boxes.shape == (2, 32, 4)
+    assert out.final_logits.shape == (2, 32, 12)
+    assert out.observability.shape == (2, 32)
+    assert out.halting_dist.shape == (2, 6, 32)
+    assert out.dynamics_features.shape == (2, 6, 32, 6)
+
+    # Halting distribution must sum to 1 across decoder layers
+    halting_sums = out.halting_dist.sum(dim=1)
+    assert torch.allclose(halting_sums, torch.ones_like(halting_sums), atol=1e-5)
+
+    # Observability strictly in (0, 1) and expected exit layer in [1, 6]
+    assert (out.observability > 0.0).all() and (out.observability < 1.0).all()
+    assert (out.expected_exit_layer >= 1.0 - 1e-4).all() and (out.expected_exit_layer <= 6.0 + 1e-4).all()
+
+
+def test_amc_decoder_loss_and_gradient_flow() -> None:
+    traj = _make_synthetic_trajectory(bsz=2, num_layers=6, num_queries=32, text_len=12, d_model=256)
+    amc = AMCDecoder(d_model=256, hidden_dim=64, enable_transient_refiner=True, refiner_hidden_dim=128)
+    criterion = AMCDecoderLoss(ponder_lambda_prior=0.45, ponder_beta=0.05)
+
+    gt_boxes = [
+        torch.tensor([[0.5, 0.5, 0.2, 0.2], [0.2, 0.3, 0.05, 0.05]], dtype=torch.float32),
+        torch.tensor([[0.7, 0.6, 0.15, 0.25]], dtype=torch.float32),
+    ]
+
+    out = amc(traj)
+    losses = criterion(out, traj, gt_boxes)
+    assert torch.isfinite(losses["total_loss"])
+    losses["total_loss"].backward()
+
+    gate_grads = [p.grad for p in amc.gate.parameters() if p.grad is not None]
+    refiner_grads = [p.grad for p in amc.refiner.parameters() if p.grad is not None]
+    assert len(gate_grads) > 0 and any(g.abs().sum().item() > 0 for g in gate_grads)
+    assert len(refiner_grads) > 0 and any(g.abs().sum().item() > 0 for g in refiner_grads)
+
+
+def test_visibility_conditioned_hmm_occlusion_resilience() -> None:
+    hmm = VisibilityConditionedHMM(
+        eps_10=0.02,
+        eps_01=0.02,
+        init_present_prior=0.5,
+        unobservable_entropy_threshold=0.62,
+    )
+
+    # 3 clear frames where helmet is clearly present (O_t = 0.95, V_t = 0.95)
+    belief = 0.5
+    for _ in range(3):
+        belief, ent, label = hmm.update(belief, obs_prob=0.95, observability=0.95)
+    assert label == "Present"
+    assert belief > 0.95
+
+    # Now 3 heavily occluded frames where raw detector erroneously outputs O_t = 0.05,
+    # but Route 3 signals low observability V_t = 0.05.
+    for _ in range(3):
+        belief, ent, label = hmm.update(belief, obs_prob=0.05, observability=0.05)
+    assert label == "Present", "HMM should resist noisy occluded frames when V_t is low"
+    assert belief > 0.80
+
+    # Prolonged total occlusion (40 frames without observation) -> belief decays to Unobservable
+    for _ in range(40):
+        belief, ent, label = hmm.predict_only(belief)
+    assert label == "Unobservable"
+    assert ent >= 0.62
+
+
+def test_multi_track_hmm_manager_and_secondary_fusion() -> None:
+    mgr = MultiTrackHMMManager(VisibilityConditionedHMM(), iou_threshold=0.3)
+
+    # Frame 1: two people detected
+    boxes_f1 = np.array([[10, 10, 110, 210], [300, 50, 340, 120]], dtype=np.float32)
+    tracks = mgr.step(boxes_f1, obs_probs=np.array([0.92, 0.52]), observabilities=np.array([0.92, 0.20]))
+    assert len(tracks) == 2
+    assert tracks[0].state_label == "Present"
+    assert tracks[1].state_label == "Unobservable"
+
+    # Secondary Active Zoom-in observation resolves uncertain track 2
+    resolved = mgr.incorporate_secondary_observation(tracks[1].track_id, obs_prob=0.94, observability=0.88)
+    assert resolved.state_label == "Present"
+    assert resolved.belief_present > 0.85
+
+
+def test_pomdp_active_router_decisions() -> None:
+    router = POMDPActiveRouter(
+        cost_accept=0.0,
+        cost_zoom_in=0.12,
+        cost_vlm_verify=0.35,
+        eig_weight=1.0,
+        small_area_threshold=0.015,
+    )
+
+    # 1. Confident target -> Accept
+    d_accept = router.decide(belief_present=0.97, observability=0.95, norm_box_area=0.05)
+    assert d_accept.action == ActionType.ACCEPT
+
+    # 2. Uncertain distant small target -> Active Zoom-in
+    d_zoom = router.decide(belief_present=0.52, observability=0.20, norm_box_area=0.004)
+    assert d_zoom.action == ActionType.ACTIVE_ZOOM_IN
+
+    # 3. Uncertain large occluded target -> VLM Verify
+    d_vlm = router.decide(belief_present=0.50, observability=0.15, norm_box_area=0.15)
+    assert d_vlm.action == ActionType.VLM_VERIFY
+
+    # Crop bounds safety check
+    crop = router.compute_zoom_crop_box((5, 5, 25, 35), image_width=1280, image_height=720)
+    assert crop[0] >= 0 and crop[1] >= 0 and crop[2] <= 1280 and crop[3] <= 720
+    assert crop[2] > crop[0] and crop[3] > crop[1]
+
+
+def test_real_mm_grounding_dino_6layer_extractor_integration() -> None:
+    """Verify LLMDetBackboneExtractor works directly with HuggingFace MMGroundingDinoForObjectDetection."""
+    from transformers import MMGroundingDinoConfig, MMGroundingDinoForObjectDetection
+
+    tiny_cfg = MMGroundingDinoConfig(
+        backbone_config={
+            "model_type": "swin",
+            "image_size": 128,
+            "patch_size": 4,
+            "embed_dim": 16,
+            "depths": [1, 1, 1, 1],
+            "num_heads": [1, 2, 4, 8],
+            "window_size": 4,
+            "out_indices": [2, 3, 4],
+        },
+        text_config={
+            "model_type": "bert",
+            "vocab_size": 100,
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": 64,
+        },
+        d_model=32,
+        encoder_layers=1,
+        decoder_layers=6,
+        encoder_attention_heads=2,
+        decoder_attention_heads=2,
+        encoder_ffn_dim=64,
+        decoder_ffn_dim=64,
+        num_queries=16,
+        num_feature_levels=4,
+        max_text_len=16,
+    )
+    model = MMGroundingDinoForObjectDetection(tiny_cfg)
+    extractor = LLMDetBackboneExtractor(model=model, processor=None, freeze=True)
+
+    # Confirm all base weights are frozen
+    assert all(not p.requires_grad for p in extractor.parameters())
+
+    pixel_values = torch.randn(1, 3, 128, 128)
+    input_ids = torch.randint(1, 50, (1, 10))
+    attention_mask = torch.ones(1, 10, dtype=torch.long)
+
+    traj = extractor(pixel_values=pixel_values, input_ids=input_ids, attention_mask=attention_mask)
+    assert traj.layer_logits.shape == (1, 6, 16, 16)
+    assert traj.text_token_mask.shape == (1, 16)
+    assert traj.layer_boxes.shape == (1, 6, 16, 4)
+    assert traj.layer_hidden_states.shape == (1, 6, 16, 32)
+
+    # Feed real 6-layer trajectory into Route 3 AMCDecoder
+    amc = AMCDecoder(d_model=32, hidden_dim=32, enable_transient_refiner=True, refiner_hidden_dim=32)
+    amc_out = amc(traj)
+    assert amc_out.final_boxes.shape == (1, 16, 4)
+    assert amc_out.observability.shape == (1, 16)
+
+
+def test_openvision_construction_ppe_dataset_loader() -> None:
+    root = Path("D:/openvision/data/construction_ppe/raw/construction-ppe")
+    if not root.exists():
+        return
+    ds = YoloDetectionDataset(root, split="val", max_samples=5)
+    assert len(ds) == 5
+    sample = ds[0]
+    assert sample.image.mode == "RGB"
+    assert sample.boxes_cxcywh.ndim == 2 and sample.boxes_cxcywh.shape[1] == 4
+    assert len(sample.class_names) == 12

@@ -1,0 +1,90 @@
+# Markov-Grounding-DINO Default Configuration
+# Backbone: LLMDet-Tiny (MM-Grounding-DINO Swin-T architecture via HuggingFace transformers)
+
+model:
+  # Primary checkpoint: iSEE-Laboratory/llmdet_tiny
+  # Fallback checkpoint: openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det
+  checkpoint: "iSEE-Laboratory/llmdet_tiny"
+  fallback_checkpoint: "openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det"
+  freeze_backbone: true
+  num_decoder_layers: 6
+  d_model: 256
+  num_queries: 900
+
+# Layer 1 (Route 3): Absorbing Markov Chain Decoder (AMC-Decoder)
+amc_decoder:
+  hidden_dim: 64
+  # Feature vector per query per layer: [delta_box_giou, kl_div, cls_entropy, log_area, max_prob, layer_idx_norm]
+  feature_dim: 6
+  # PonderNet geometric prior parameter lambda_p in (0, 1)
+  ponder_lambda_prior: 0.45
+  # KL regularization weight beta in PonderNet loss
+  ponder_beta: 0.05
+  # Early-exit / absorption cumulative threshold tau during inference
+  absorption_threshold: 0.85
+  # Optional Top-K query pruning ratios per layer during inference (null = disabled, keep all 900)
+  prune_ratios: null
+  # Residual box & logit refinement head for unabsorbed (transient) queries
+  enable_transient_refiner: true
+  refiner_hidden_dim: 128
+
+# Layer 2 (Route 2): Visibility-Conditioned HMM + POMDP Active Router
+markov_temporal:
+  # State space: 0 = Absent (non-compliant), 1 = Present (compliant)
+  # Strong diagonal transition matrix T: P(S_t = j | S_{t-1} = i)
+  eps_10: 0.02  # P(Present -> Absent) per frame
+  eps_01: 0.02  # P(Absent -> Present) per frame
+  # Initial prior P(S_0 = Present)
+  init_present_prior: 0.5
+  # Minimum/maximum observability floor/ceiling to avoid numerical degeneracy
+  min_observability: 0.05
+  max_observability: 0.99
+  # Belief entropy threshold above which track is explicitly marked Unobservable
+  unobservable_entropy_threshold: 0.62  # max binary entropy is ln(2) ~= 0.693
+  # IoU threshold for simple multi-frame track association
+  track_iou_threshold: 0.30
+  max_track_age: 15
+
+pomdp_router:
+  # Action costs: c(a0=Accept) < c(a1=Active Zoom-in) << c(a2=VLM Verify)
+  cost_accept: 0.0
+  cost_zoom_in: 0.12
+  cost_vlm_verify: 0.35
+  # Information gain scaling weight lambda
+  eig_weight: 1.0
+  # Expected observability after local high-res ROI zoom-in vs VLM verify
+  zoom_expected_observability: 0.85
+  vlm_expected_observability: 0.95
+  # Normalized box area threshold below which Zoom-in is preferred for small targets
+  small_area_threshold: 0.015
+  # ROI crop expansion factor for Active Zoom-in
+  zoom_crop_scale: 2.2
+  zoom_min_size_px: 160
+
+# Training configuration (Colab T4 16GB friendly)
+training:
+  seed: 42
+  epochs: 12
+  batch_size: 4
+  grad_accum_steps: 2
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  warmup_ratio: 0.1
+  fp16: true
+  num_workers: 2
+  iou_match_threshold: 0.5
+  save_dir: "outputs/amc_checkpoints"
+
+# Datasets (compatible with D:\openvision\data)
+data:
+  construction_ppe_root: "D:/openvision/data/construction_ppe/raw/construction-ppe"
+  far_ppe_root: "D:/openvision/data/construction_ppe/far_ppe_4class"
+  videos_dir: "D:/openvision/data/construction_videos"
+  default_prompts:
+    - "person"
+    - "helmet"
+    - "safety vest"
+    - "head"
+    - "gloves"
+    - "boots"
+    - "goggles"
