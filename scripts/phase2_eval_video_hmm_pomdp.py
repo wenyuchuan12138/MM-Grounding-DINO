@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
+from tqdm import tqdm
 
 from src.backbone.llmdet_extractor import LLMDetBackboneExtractor
 from src.markov_decoder.amc_decoder import AMCDecoder
@@ -78,7 +79,13 @@ def main() -> None:
     if args.amc_checkpoint is not None and Path(args.amc_checkpoint).exists():
         ckpt = torch.load(args.amc_checkpoint, map_location=args.device)
         amc_decoder.load_state_dict(ckpt["amc_decoder_state_dict"])
-        print(f"[Phase 2] Loaded trained AMC-Decoder weights from {args.amc_checkpoint}")
+        print(f"[Phase 2] Loaded trained AMC-Decoder weights from {args.amc_checkpoint}", flush=True)
+    else:
+        print(
+            f"[Phase 2 WARNING] Checkpoint '{args.amc_checkpoint}' not found! "
+            f"Running with untrained AMC-Decoder weights (run Phase 1 first for calibrated V_t).",
+            flush=True,
+        )
 
     t_cfg = cfg["markov_temporal"]
     hmm = VisibilityConditionedHMM(
@@ -136,6 +143,7 @@ def main() -> None:
         raw_sequences: dict[int, list[str]] = {}
         hmm_sequences: dict[int, list[str]] = {}
 
+        pbar = tqdm(total=args.max_frames_per_video, desc=f"Evaluating {vpath.name}")
         while cap.isOpened() and processed < args.max_frames_per_video:
             ret, frame_bgr = cap.read()
             if not ret:
@@ -163,6 +171,8 @@ def main() -> None:
 
             processed += 1
             frame_idx += 1
+            pbar.update(1)
+        pbar.close()
 
         cap.release()
         raw_flicker = compute_flicker_rate(list(raw_sequences.values()))
