@@ -240,3 +240,40 @@ def test_openvision_construction_ppe_dataset_loader() -> None:
     assert sample.image.mode == "RGB"
     assert sample.boxes_cxcywh.ndim == 2 and sample.boxes_cxcywh.shape[1] == 4
     assert len(sample.class_names) == 12
+
+
+def test_phase1_cached_trajectory_collate_and_auroc() -> None:
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from phase1_train_amc_decoder import (
+        CachedSampleTrajectory,
+        collate_cached_batch,
+        compute_binary_auroc,
+        evaluate_amc_on_val_cache,
+    )
+
+    auroc = compute_binary_auroc(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.8, 0.9]))
+    assert abs(auroc - 1.0) < 1e-6
+
+    items = [
+        CachedSampleTrajectory(
+            layer_logits=torch.randn(6, 16, 8, dtype=torch.float16),
+            layer_boxes=torch.rand(6, 16, 4, dtype=torch.float16).clamp(0.05, 0.95),
+            layer_hidden_states=torch.randn(6, 16, 32, dtype=torch.float16),
+            init_reference_points=torch.rand(16, 4, dtype=torch.float16).clamp(0.05, 0.95),
+            text_token_mask=torch.ones(8, dtype=torch.bool),
+            gt_boxes=torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=torch.float32),
+        )
+        for _ in range(3)
+    ]
+    traj, gt_list = collate_cached_batch(items, device="cpu")
+    assert traj.layer_logits.shape == (3, 6, 16, 8)
+    assert len(gt_list) == 3
+
+    amc = AMCDecoder(d_model=32, hidden_dim=32, enable_transient_refiner=True, refiner_hidden_dim=32)
+    criterion = AMCDecoderLoss()
+    metrics = evaluate_amc_on_val_cache(amc, items, criterion, batch_size=2, device="cpu", score_threshold=0.01)
+    assert "auroc_observability_V" in metrics and np.isfinite(metrics["val_total_loss"])
