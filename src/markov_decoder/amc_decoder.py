@@ -220,6 +220,25 @@ class AMCDecoder(nn.Module):
         )
 
     def forward(self, trajectory: DecoderTrajectory) -> AMCDecoderOutput:
+        # Run Markov dynamics & halting arithmetic in float32 for numerical stability under FP16 AMP
+        device_type = trajectory.layer_boxes.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            traj_fp32 = DecoderTrajectory(
+                layer_logits=trajectory.layer_logits.float(),
+                layer_boxes=trajectory.layer_boxes.float(),
+                layer_hidden_states=trajectory.layer_hidden_states.float(),
+                init_reference_points=trajectory.init_reference_points.float(),
+                text_token_mask=trajectory.text_token_mask,
+                input_ids=trajectory.input_ids,
+                encoder_text_hidden_state=(
+                    trajectory.encoder_text_hidden_state.float()
+                    if trajectory.encoder_text_hidden_state is not None
+                    else None
+                ),
+            )
+            return self._forward_fp32(traj_fp32)
+
+    def _forward_fp32(self, trajectory: DecoderTrajectory) -> AMCDecoderOutput:
         dynamics = compute_layer_dynamics(trajectory)  # (B, L, Q, 6)
         a_probs = self.gate(dynamics, trajectory.layer_hidden_states)  # (B, L, Q)
 

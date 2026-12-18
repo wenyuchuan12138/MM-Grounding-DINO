@@ -74,14 +74,29 @@ class AMCDecoderLoss(nn.Module):
         trajectory: DecoderTrajectory,
         gt_boxes_list: list[torch.Tensor],
     ) -> dict[str, torch.Tensor]:
-        """Compute total loss and component dictionary for a batch."""
+        """Compute total loss and component dictionary for a batch (strictly in FP32 for AMP safety)."""
+        device = amc_out.final_boxes.device
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            return self._forward_fp32(amc_out, trajectory, gt_boxes_list)
+
+    def _forward_fp32(
+        self,
+        amc_out: AMCDecoderOutput,
+        trajectory: DecoderTrajectory,
+        gt_boxes_list: list[torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
         bsz, num_layers, num_queries, _ = trajectory.layer_boxes.shape
         device = amc_out.final_boxes.device
-        dtype = amc_out.final_boxes.dtype
+        dtype = torch.float32
+        layer_boxes_all = trajectory.layer_boxes.float()
+        final_boxes_all = amc_out.final_boxes.float()
+        final_logits_all = amc_out.final_logits.float()
+        halting_all = amc_out.halting_dist.float()
+        obs_all = amc_out.observability.float()
 
         prior = build_geometric_prior(num_layers, self.ponder_lambda_prior, device, dtype)  # (L,)
         # KL(h_i || p_G) averaged over batch and queries
-        h = amc_out.halting_dist.clamp(min=1e-6)  # (B, L, Q)
+        h = halting_all.clamp(min=1e-6)  # (B, L, Q)
         kl_per_query = (h * (torch.log(h) - torch.log(prior[None, :, None].clamp(min=1e-6)))).sum(dim=1)
         loss_kl = kl_per_query.mean()
 
@@ -93,9 +108,9 @@ class AMCDecoderLoss(nn.Module):
 
         for b in range(bsz):
             gt_boxes = gt_boxes_list[b].to(device=device, dtype=dtype)  # (M, 4)
-            final_boxes_b = amc_out.final_boxes[b]  # (Q, 4)
+            final_boxes_b = final_boxes_all[b]  # (Q, 4)
 
-            probs_b = amc_out.final_logits[b].sigmoid()  # (Q, T)
+            probs_b = final_logits_all[b].sigmoid()  # (Q, T)
             if token_mask is not None:
                 probs_b = probs_b * token_mask[b][None, :].to(dtype=dtype)
             pred_scores_b = probs_b.max(dim=-1).values  # (Q,)
@@ -107,13 +122,13 @@ class AMCDecoderLoss(nn.Module):
             if q_idx.numel() > 0:
                 matched_gt = gt_boxes[gt_idx]  # (K, 4)
                 # 1. PonderNet expected box loss over all L layers for matched queries
-                layer_boxes_matched = trajectory.layer_boxes[b, :, q_idx, :]  # (L, K, 4)
+                layer_boxes_matched = layer_boxes_all[b, :, q_idx, :]  # (L, K, 4)
                 gt_expanded = matched_gt.unsqueeze(0).expand_as(layer_boxes_matched)
                 layer_giou = paired_giou_cxcywh(layer_boxes_matched, gt_expanded)  # (L, K)
                 layer_l1 = F.l1_loss(layer_boxes_matched, gt_expanded, reduction="none").sum(dim=-1)  # (L, K)
                 layer_det_cost = (1.0 - layer_giou) + layer_l1  # (L, K)
 
-                h_matched = amc_out.halting_dist[b, :, q_idx]  # (L, K)
+                h_matched = halting_all[b, :, q_idx]  # (L, K)
                 ponder_losses.append((h_matched * layer_det_cost).sum(dim=0).mean())
 
                 # 2. Final refined box loss
@@ -138,7 +153,7 @@ class AMCDecoderLoss(nn.Module):
                     eval_idx = q_idx
                 obs_losses.append(
                     F.binary_cross_entropy(
-                        amc_out.observability[b, eval_idx].clamp(1e-5, 1.0 - 1e-5),
+                        obs_all[b, eval_idx].clamp(1e-5, 1.0 - 1e-5),
                         obs_target[eval_idx],
                     )
                 )
@@ -147,14 +162,14 @@ class AMCDecoderLoss(nn.Module):
                 top_neg = torch.topk(pred_scores_b, k=min(16, num_queries)).indices
                 obs_losses.append(
                     F.binary_cross_entropy(
-                        amc_out.observability[b, top_neg].clamp(1e-5, 1.0 - 1e-5),
+                        obs_all[b, top_neg].clamp(1e-5, 1.0 - 1e-5),
                         obs_target[top_neg],
                     )
                 )
 
-        loss_ponder = torch.stack(ponder_losses).mean() if ponder_losses else amc_out.final_boxes.sum() * 0.0
-        loss_refine = torch.stack(refine_losses).mean() if refine_losses else amc_out.final_boxes.sum() * 0.0
-        loss_obs = torch.stack(obs_losses).mean() if obs_losses else amc_out.observability.sum() * 0.0
+        loss_ponder = torch.stack(ponder_losses).mean() if ponder_losses else final_boxes_all.sum() * 0.0
+        loss_refine = torch.stack(refine_losses).mean() if refine_losses else final_boxes_all.sum() * 0.0
+        loss_obs = torch.stack(obs_losses).mean() if obs_losses else obs_all.sum() * 0.0
 
         total_loss = (
             loss_ponder

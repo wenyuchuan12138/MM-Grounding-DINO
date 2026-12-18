@@ -111,13 +111,17 @@ class LLMDetBackboneExtractor(nn.Module):
         else:
             images_list = list(images)
 
-        # Normalize text_labels to list[list[str]] as expected by MM-Grounding-DINO / LLMDet processor
+        # Normalize text_labels to list[list[str]] with clean lowercase phrases
         if len(text_labels) > 0 and isinstance(text_labels[0], str):
-            labels_batch = [list(text_labels) for _ in range(len(images_list))]  # type: ignore[arg-type]
+            clean = [str(lbl).replace("_", " ").strip().lower() for lbl in text_labels]
+            labels_batch = [clean for _ in range(len(images_list))]
         else:
-            labels_batch = [list(lbls) for lbls in text_labels]  # type: ignore[arg-type]
+            labels_batch = [
+                [str(lbl).replace("_", " ").strip().lower() for lbl in lbls]  # type: ignore[union-attr]
+                for lbls in text_labels
+            ]
 
-        inputs = self.processor(images=images_list, text=labels_batch, return_tensors="pt")
+        inputs = self.processor(images=images_list, text=labels_batch, padding=True, return_tensors="pt")
         if device is not None:
             inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
         return inputs

@@ -25,6 +25,22 @@ class DetectionSample:
     image_size: tuple[int, int]  # (width, height)
 
 
+DEFAULT_CONSTRUCTION_PPE_NAMES = [
+    "helmet",
+    "gloves",
+    "vest",
+    "boots",
+    "goggles",
+    "person",
+    "no helmet",
+    "no goggle",
+    "no gloves",
+    "no boots",
+    "forklift",
+    "no vest",
+]
+
+
 class YoloDetectionDataset(Dataset):
     """Loads YOLO-format detection datasets (e.g., construction-ppe, far_ppe_4class)."""
 
@@ -34,31 +50,38 @@ class YoloDetectionDataset(Dataset):
         split: str = "val",
         yaml_name: str | None = None,
         max_samples: int | None = None,
+        class_names: list[str] | None = None,
     ) -> None:
         self.root = Path(dataset_root)
         self.split = split
 
-        # Locate dataset yaml
+        # Locate dataset yaml (optional if class_names provided or default construction-ppe)
         if yaml_name is not None:
             yaml_path = self.root / yaml_name
         else:
-            candidates = [self.root / "data.yaml", self.root / "far_ppe.yaml"]
+            candidates = [
+                self.root / "data.yaml",
+                self.root / "construction-ppe.yaml",
+                self.root / "far_ppe.yaml",
+            ]
             yaml_path = next((p for p in candidates if p.exists()), None)
-        if yaml_path is None or not yaml_path.exists():
-            raise FileNotFoundError(f"Could not find dataset YAML in {self.root}")
 
-        with open(yaml_path, "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
+        if yaml_path is not None and yaml_path.exists():
+            with open(yaml_path, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f)
 
-        names_raw = cfg.get("names", {})
-        if isinstance(names_raw, dict):
-            self.id_to_name = {int(k): str(v) for k, v in names_raw.items()}
-        elif isinstance(names_raw, list):
-            self.id_to_name = {i: str(v) for i, v in enumerate(names_raw)}
+            names_raw = cfg.get("names", {})
+            if isinstance(names_raw, dict):
+                self.id_to_name = {int(k): str(v) for k, v in names_raw.items()}
+            elif isinstance(names_raw, list):
+                self.id_to_name = {i: str(v) for i, v in enumerate(names_raw)}
+            else:
+                raise ValueError(f"Unsupported names format in {yaml_path}")
+            self.class_names = [self.id_to_name[i] for i in sorted(self.id_to_name.keys())]
         else:
-            raise ValueError(f"Unsupported names format in {yaml_path}")
-
-        self.class_names = [self.id_to_name[i] for i in sorted(self.id_to_name.keys())]
+            fallback_names = class_names if class_names is not None else DEFAULT_CONSTRUCTION_PPE_NAMES
+            self.id_to_name = {i: str(v) for i, v in enumerate(fallback_names)}
+            self.class_names = list(fallback_names)
 
         img_dir = self.root / "images" / split
         lbl_dir = self.root / "labels" / split

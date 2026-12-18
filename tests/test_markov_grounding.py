@@ -92,6 +92,15 @@ def test_amc_decoder_loss_and_gradient_flow() -> None:
     assert len(refiner_grads) > 0 and any(g.abs().sum().item() > 0 for g in refiner_grads)
 
 
+    # Also verify AMP autocast safety (simulates Colab T4 FP16 training loop)
+    amc.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        out_amp = amc(traj)
+        losses_amp = criterion(out_amp, traj, gt_boxes)
+    assert torch.isfinite(losses_amp["total_loss"])
+    losses_amp["total_loss"].backward()
+
+
 def test_visibility_conditioned_hmm_occlusion_resilience() -> None:
     hmm = VisibilityConditionedHMM(
         eps_10=0.02,
