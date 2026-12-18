@@ -43,7 +43,9 @@ markov_temporal:
   unobservable_entropy_threshold: 0.62  # max binary entropy is ln(2) ~= 0.693
   # IoU threshold for simple multi-frame track association
   track_iou_threshold: 0.30
-  max_track_age: 15
+  max_track_age: 6
+  focal_center_threshold: 0.30
+  focal_temperature: 0.35
 
 pomdp_router:
   # Action costs: c(a0=Accept) < c(a1=Active Zoom-in) << c(a2=VLM Verify)

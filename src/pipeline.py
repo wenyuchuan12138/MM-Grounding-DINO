@@ -12,7 +12,12 @@ from torchvision.ops import nms
 
 from src.backbone.llmdet_extractor import DecoderTrajectory, LLMDetBackboneExtractor
 from src.markov_decoder.amc_decoder import AMCDecoder, AMCDecoderOutput
-from src.markov_temporal.visibility_hmm import MultiTrackHMMManager, TrackBeliefState, VisibilityConditionedHMM
+from src.markov_temporal.visibility_hmm import (
+    MultiTrackHMMManager,
+    TrackBeliefState,
+    VisibilityConditionedHMM,
+    calibrate_focal_score,
+)
 from src.pomdp_router.router import ActionType, POMDPActiveRouter, RoutingDecision
 from src.utils.geometry import box_cxcywh_to_xyxy
 
@@ -42,7 +47,9 @@ class MarkovGroundingPipeline:
         hmm_manager: MultiTrackHMMManager | None = None,
         router: POMDPActiveRouter | None = None,
         device: str | torch.device = "cpu",
-        score_threshold: float = 0.25,
+        score_threshold: float = 0.22,
+        focal_center_threshold: float = 0.30,
+        focal_temperature: float = 0.35,
         nms_iou_threshold: float = 0.50,
         max_zooms_per_frame: int = 2,
     ) -> None:
@@ -52,6 +59,8 @@ class MarkovGroundingPipeline:
         self.router = router or POMDPActiveRouter()
         self.device = torch.device(device)
         self.score_threshold = score_threshold
+        self.focal_center_threshold = focal_center_threshold
+        self.focal_temperature = focal_temperature
         self.nms_iou_threshold = nms_iou_threshold
         self.max_zooms_per_frame = max_zooms_per_frame
 
@@ -118,11 +127,19 @@ class MarkovGroundingPipeline:
         enable_active_zoom: bool = True,
     ) -> FrameInferenceResult:
         """Process one video frame through Route 3 -> Route 2 HMM -> POMDP Active Router."""
-        _, amc_out, boxes_xyxy, scores, observabilities, labels = self.infer_single_image(image, text_labels)
+        _, amc_out, boxes_xyxy, raw_scores, observabilities, labels = self.infer_single_image(image, text_labels)
         w, h = image.size
         img_area = float(max(w * h, 1))
 
-        tracks = self.hmm_manager.step(boxes_xyxy, scores, observabilities)
+        # Calibrate Focal-Loss raw scores around center threshold (0.30 -> 0.50) before HMM Bayesian update
+        cal_scores = np.array(
+            [
+                calibrate_focal_score(float(s), self.focal_center_threshold, self.focal_temperature)
+                for s in raw_scores
+            ],
+            dtype=np.float32,
+        )
+        tracks = self.hmm_manager.step(boxes_xyxy, cal_scores, observabilities)
         decisions: dict[int, RoutingDecision] = {}
         zoom_triggers = 0
         vlm_triggers = 0
@@ -154,9 +171,12 @@ class MarkovGroundingPipeline:
                 _, _, _, z_scores, z_obs, _ = self.infer_single_image(roi, text_labels)
                 if len(z_scores) > 0:
                     best_i = int(np.argmax(z_scores))
+                    z_cal = calibrate_focal_score(
+                        float(z_scores[best_i]), self.focal_center_threshold, self.focal_temperature
+                    )
                     self.hmm_manager.incorporate_secondary_observation(
                         track.track_id,
-                        obs_prob=float(z_scores[best_i]),
+                        obs_prob=z_cal,
                         observability=float(max(z_obs[best_i], self.router.zoom_expected_observability)),
                     )
 
@@ -164,7 +184,7 @@ class MarkovGroundingPipeline:
         exit_layers = amc_out.expected_exit_layer[0].cpu().numpy()
         return FrameInferenceResult(
             boxes_xyxy=boxes_xyxy,
-            scores=scores,
+            scores=cal_scores,
             observabilities=observabilities,
             expected_exit_layers=exit_layers,
             labels=labels,

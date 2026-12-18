@@ -24,6 +24,24 @@ def _binary_entropy_scalar(p: float, eps: float = 1e-9) -> float:
     return -(p_c * math.log(p_c) + (1.0 - p_c) * math.log(1.0 - p_c))
 
 
+def calibrate_focal_score(
+    raw_score: float,
+    center_threshold: float = 0.30,
+    temperature: float = 0.35,
+    eps: float = 1e-5,
+) -> float:
+    """Calibrate Focal-Loss sigmoid score (centered around ~0.30 in Grounding DINO / LLMDet) to [0, 1] centered at 0.5.
+
+    Maps raw_score == center_threshold -> 0.50, raw_score == 0.45 -> ~0.86, raw_score == 0.22 -> ~0.23.
+    """
+    s = min(max(float(raw_score), eps), 1.0 - eps)
+    tau = min(max(float(center_threshold), eps), 1.0 - eps)
+    logit_s = math.log(s / (1.0 - s))
+    logit_tau = math.log(tau / (1.0 - tau))
+    z = max(min((logit_s - logit_tau) / max(float(temperature), 1e-3), 20.0), -20.0)
+    return 1.0 / (1.0 + math.exp(-z))
+
+
 def _box_iou_xyxy_np(a: np.ndarray, b: np.ndarray) -> float:
     x1 = max(float(a[0]), float(b[0]))
     y1 = max(float(a[1]), float(b[1]))

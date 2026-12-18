@@ -237,19 +237,36 @@ class LLMDetBackboneExtractor(nn.Module):
         if tokenizer is None or len(text_labels) == 0:
             return probs.max(dim=-1, keepdim=True).values
 
-        # Identify positive token spans by matching each label's tokenized sub-sequence inside input_ids[0]
+        # Identify positive token spans by matching each cleaned label's tokenized sub-sequence
+        # bounded by [CLS] (101), [SEP] (102), or '.' (1012) inside input_ids[0].
         ids_seq = input_ids[0].tolist()
+        boundary_ids = {
+            getattr(tokenizer, "cls_token_id", 101),
+            getattr(tokenizer, "sep_token_id", 102),
+            1012,  # '.' separator in BERT
+        }
         per_class_probs: list[torch.Tensor] = []
 
         for label in text_labels:
-            label_ids = tokenizer.encode(label, add_special_tokens=False)
+            clean_label = str(label).replace("_", " ").strip().lower()
+            label_ids = tokenizer.encode(clean_label, add_special_tokens=False)
             matched_indices: list[int] = []
             if label_ids:
                 span_len = len(label_ids)
+                # First try exact phrase-boundary match (prevents 'helmet' matching inside 'no helmet')
                 for start in range(len(ids_seq) - span_len + 1):
                     if ids_seq[start : start + span_len] == label_ids:
-                        matched_indices.extend(range(start, start + span_len))
-                        break
+                        prev_ok = start == 0 or ids_seq[start - 1] in boundary_ids
+                        next_ok = (start + span_len >= len(ids_seq)) or (ids_seq[start + span_len] in boundary_ids)
+                        if prev_ok and next_ok:
+                            matched_indices.extend(range(start, start + span_len))
+                            break
+                # Fallback to substring match if custom tokenizer uses different separators
+                if not matched_indices:
+                    for start in range(len(ids_seq) - span_len + 1):
+                        if ids_seq[start : start + span_len] == label_ids:
+                            matched_indices.extend(range(start, start + span_len))
+                            break
             if matched_indices:
                 idx_tensor = torch.tensor(matched_indices, dtype=torch.long, device=logits.device)
                 cls_prob = probs.index_select(-1, idx_tensor).max(dim=-1).values

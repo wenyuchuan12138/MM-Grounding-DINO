@@ -277,3 +277,46 @@ def test_phase1_cached_trajectory_collate_and_auroc() -> None:
     criterion = AMCDecoderLoss()
     metrics = evaluate_amc_on_val_cache(amc, items, criterion, batch_size=2, device="cpu", score_threshold=0.01)
     assert "auroc_observability_V" in metrics and np.isfinite(metrics["val_total_loss"])
+
+
+def test_focal_calibration_phrase_matching_and_coco_ap() -> None:
+    import sys
+
+    from src.markov_temporal.visibility_hmm import calibrate_focal_score
+
+    # Center threshold maps strictly to 0.50; >0.30 maps >0.50; <0.30 maps <0.50
+    assert abs(calibrate_focal_score(0.30, center_threshold=0.30) - 0.50) < 1e-6
+    assert calibrate_focal_score(0.45, center_threshold=0.30) > 0.80
+    assert calibrate_focal_score(0.22, center_threshold=0.30) < 0.30
+
+    # Verify phrase boundary matching distinguishes 'helmet' from 'no_helmet'
+    class DummyTokenizer:
+        cls_token_id = 101
+        sep_token_id = 102
+        vocab = {"helmet": 10, "no": 20, ".": 1012}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [self.vocab[w] for w in text.split()]
+
+    # Sequence: [CLS] no helmet . helmet . [SEP]
+    input_ids = torch.tensor([[101, 20, 10, 1012, 10, 1012, 102]], dtype=torch.long)
+    # Give high logit (+4.0) to standalone 'helmet' at index 4, low (-4.0) to 'no helmet' at indices 1,2
+    logits = torch.full((2, 7), -4.0)
+    logits[:, 4] = 4.0
+    probs = LLMDetBackboneExtractor.aggregate_phrase_scores(
+        logits, input_ids, DummyTokenizer(), ["helmet", "no_helmet"]
+    )
+    assert probs.shape == (2, 2)
+    assert (probs[:, 0] > 0.95).all(), "'helmet' must match standalone span, not 'no helmet'"
+    assert (probs[:, 1] < 0.05).all(), "'no_helmet' must match 'no helmet' span"
+
+    # Verify COCO 101-point AP evaluator
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from eval_ablation_map import DetEntry, GTEntry, compute_coco_ap_for_class
+
+    gts = {0: [GTEntry(box_xyxy=np.array([0.1, 0.1, 0.3, 0.3]), area=0.04)]}
+    dets = [DetEntry(image_idx=0, score=0.9, box_xyxy=np.array([0.1, 0.1, 0.3, 0.3]))]
+    ap = compute_coco_ap_for_class(dets, gts, iou_thr=0.5)
+    assert ap is not None and abs(ap - 1.0) < 1e-6

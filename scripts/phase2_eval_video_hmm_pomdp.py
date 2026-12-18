@@ -121,6 +121,9 @@ def main() -> None:
         hmm_manager=hmm_manager,
         router=router,
         device=args.device,
+        score_threshold=0.22,
+        focal_center_threshold=float(t_cfg.get("focal_center_threshold", 0.30)),
+        focal_temperature=float(t_cfg.get("focal_temperature", 0.35)),
     )
 
     prompts = cfg["data"]["default_prompts"]
@@ -141,7 +144,8 @@ def main() -> None:
         unobs_steps = 0
 
         raw_sequences: dict[int, list[str]] = {}
-        hmm_sequences: dict[int, list[str]] = {}
+        hmm_committed_sequences: dict[int, list[str]] = {}
+        hmm_tristate_sequences: dict[int, list[str]] = {}
 
         pbar = tqdm(total=args.max_frames_per_video, desc=f"Evaluating {vpath.name}")
         while cap.isOpened() and processed < args.max_frames_per_video:
@@ -165,9 +169,18 @@ def main() -> None:
                 total_track_steps += 1
                 if tr.state_label == "Unobservable":
                     unobs_steps += 1
-                raw_label = "Present" if tr.last_observation >= 0.5 else "Absent"
-                raw_sequences.setdefault(tr.track_id, []).append(raw_label)
-                hmm_sequences.setdefault(tr.track_id, []).append(tr.state_label)
+                else:
+                    hmm_committed_sequences.setdefault(tr.track_id, []).append(tr.state_label)
+
+                # Only record raw single-frame observation when track was actually observed this frame
+                if tr.age_since_seen == 0:
+                    raw_label = "Present" if tr.last_observation >= 0.5 else "Absent"
+                    raw_sequences.setdefault(tr.track_id, []).append(raw_label)
+                else:
+                    # Single-frame baseline without temporal tracking drops unobserved occluded frames to Absent
+                    raw_sequences.setdefault(tr.track_id, []).append("Absent")
+
+                hmm_tristate_sequences.setdefault(tr.track_id, []).append(tr.state_label)
 
             processed += 1
             frame_idx += 1
@@ -176,16 +189,19 @@ def main() -> None:
 
         cap.release()
         raw_flicker = compute_flicker_rate(list(raw_sequences.values()))
-        hmm_flicker = compute_flicker_rate(list(hmm_sequences.values()))
+        hmm_committed_flicker = compute_flicker_rate(list(hmm_committed_sequences.values()))
+        hmm_tristate_flicker = compute_flicker_rate(list(hmm_tristate_sequences.values()))
 
         results[vpath.name] = {
             "frames_processed": processed,
-            "mean_latency_ms": float(np.mean(latencies_ms)) if latencies_ms else 0.0,
-            "raw_flicker_rate": raw_flicker,
-            "hmm_flicker_rate": hmm_flicker,
-            "unobservable_rate": float(unobs_steps / max(total_track_steps, 1)),
-            "zoom_trigger_rate": float(total_zoom / max(total_track_steps, 1)),
-            "vlm_trigger_rate": float(total_vlm / max(total_track_steps, 1)),
+            "avg_tracks_per_frame": round(float(total_track_steps / max(processed, 1)), 2),
+            "mean_latency_ms": round(float(np.mean(latencies_ms)) if latencies_ms else 0.0, 1),
+            "raw_flicker_rate": round(raw_flicker, 4),
+            "hmm_committed_flicker_rate": round(hmm_committed_flicker, 4),
+            "hmm_tristate_flicker_rate": round(hmm_tristate_flicker, 4),
+            "unobservable_rate": round(float(unobs_steps / max(total_track_steps, 1)), 4),
+            "zoom_trigger_rate": round(float(total_zoom / max(total_track_steps, 1)), 4),
+            "vlm_trigger_rate": round(float(total_vlm / max(total_track_steps, 1)), 4),
             "total_track_steps": total_track_steps,
         }
         print(f"[Phase 2] {vpath.name}: {results[vpath.name]}")
