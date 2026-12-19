@@ -145,14 +145,21 @@ class MarkovAbsorptionGate(nn.Module):
 
 
 class TransientQueryRefiner(nn.Module):
-    """Residual box & logit refiner gated by transient probability (1 - V_i).
+    """Residual box & open-vocabulary logit refiner over Markov-fused trajectories.
 
     Output projections are zero-initialized so the module starts as an exact identity
-    over the frozen LLMDet-Tiny predictions, guaranteeing stable fine-tuning on Colab T4.
+    over the frozen LLMDet-Tiny / MM-Grounding-DINO predictions, guaranteeing stable fine-tuning.
     """
 
-    def __init__(self, d_model: int = 256, hidden_dim: int = 128) -> None:
+    def __init__(
+        self,
+        d_model: int = 256,
+        hidden_dim: int = 128,
+        enable_semantic_calibrator: bool = False,
+    ) -> None:
         super().__init__()
+        self.d_model = d_model
+        self.enable_semantic_calibrator = enable_semantic_calibrator
         self.norm = nn.LayerNorm(d_model)
         self.box_delta_net = nn.Sequential(
             nn.Linear(d_model + 4, hidden_dim),
@@ -170,12 +177,26 @@ class TransientQueryRefiner(nn.Module):
         nn.init.zeros_(self.logit_scale_net[-1].weight)
         nn.init.zeros_(self.logit_scale_net[-1].bias)
 
+        if enable_semantic_calibrator:
+            self.text_norm = nn.LayerNorm(d_model)
+            self.semantic_query_net = nn.Sequential(
+                nn.Linear(d_model + 1, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, d_model),
+            )
+            nn.init.zeros_(self.semantic_query_net[-1].weight)
+            nn.init.zeros_(self.semantic_query_net[-1].bias)
+        else:
+            self.text_norm = None
+            self.semantic_query_net = None
+
     def forward(
         self,
         boxes: torch.Tensor,          # (B, Q, 4) normalized cxcywh
         logits: torch.Tensor,         # (B, Q, T)
         hidden_state: torch.Tensor,   # (B, Q, D)
         observability: torch.Tensor,  # (B, Q) V_i in (0, 1)
+        encoder_text_hidden_state: torch.Tensor | None = None,  # (B, T_enc, D)
     ) -> tuple[torch.Tensor, torch.Tensor]:
         transient_weight = (1.0 - observability).unsqueeze(-1)  # (B, Q, 1)
         h = self.norm(hidden_state)
@@ -189,6 +210,28 @@ class TransientQueryRefiner(nn.Module):
         logit_input = torch.cat([h, observability.unsqueeze(-1)], dim=-1)
         logit_bias = self.logit_scale_net(logit_input) * transient_weight
         refined_logits = logits + logit_bias
+
+        # Optional open-vocabulary contrastive semantic disambiguation (e.g. 'helmet' vs bare 'head')
+        if (
+            self.enable_semantic_calibrator
+            and self.semantic_query_net is not None
+            and self.text_norm is not None
+            and encoder_text_hidden_state is not None
+        ):
+            delta_q = self.semantic_query_net(logit_input)  # (B, Q, D)
+            t_emb = self.text_norm(encoder_text_hidden_state)  # (B, T_enc, D)
+            delta_contrastive = torch.matmul(delta_q, t_emb.transpose(-1, -2)) / (float(self.d_model) ** 0.5)
+            t_overlap = min(refined_logits.shape[-1], delta_contrastive.shape[-1])
+            if t_overlap < refined_logits.shape[-1]:
+                pad = torch.zeros(
+                    (refined_logits.shape[0], refined_logits.shape[1], refined_logits.shape[-1] - t_overlap),
+                    dtype=refined_logits.dtype,
+                    device=refined_logits.device,
+                )
+                delta_full = torch.cat([delta_contrastive[..., :t_overlap], pad], dim=-1)
+            else:
+                delta_full = delta_contrastive[..., :t_overlap]
+            refined_logits = refined_logits + delta_full
 
         return refined_boxes, refined_logits
 
@@ -204,9 +247,11 @@ class AMCDecoder(nn.Module):
         enable_transient_refiner: bool = True,
         refiner_hidden_dim: int = 128,
         use_query_context: bool = True,
+        enable_semantic_calibrator: bool = False,
     ) -> None:
         super().__init__()
         self.absorption_threshold = absorption_threshold
+        self.enable_semantic_calibrator = enable_semantic_calibrator
         self.gate = MarkovAbsorptionGate(
             dynamics_dim=6,
             d_model=d_model,
@@ -214,7 +259,11 @@ class AMCDecoder(nn.Module):
             use_query_context=use_query_context,
         )
         self.refiner = (
-            TransientQueryRefiner(d_model=d_model, hidden_dim=refiner_hidden_dim)
+            TransientQueryRefiner(
+                d_model=d_model,
+                hidden_dim=refiner_hidden_dim,
+                enable_semantic_calibrator=enable_semantic_calibrator,
+            )
             if enable_transient_refiner
             else None
         )
@@ -289,6 +338,7 @@ class AMCDecoder(nn.Module):
                 logits=expected_logits,
                 hidden_state=trajectory.layer_hidden_states[:, -1],
                 observability=observability,
+                encoder_text_hidden_state=trajectory.encoder_text_hidden_state,
             )
         else:
             final_boxes, final_logits = expected_boxes, expected_logits

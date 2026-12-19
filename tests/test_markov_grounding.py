@@ -320,3 +320,101 @@ def test_focal_calibration_phrase_matching_and_coco_ap() -> None:
     dets = [DetEntry(image_idx=0, score=0.9, box_xyxy=np.array([0.1, 0.1, 0.3, 0.3]))]
     ap = compute_coco_ap_for_class(dets, gts, iou_thr=0.5)
     assert ap is not None and abs(ap - 1.0) < 1e-6
+
+
+def test_open_vocab_semantic_calibrator_and_focal_loss() -> None:
+    """Verify zero-init startup, parameter budget, and semantic disambiguation gradient flow."""
+    traj_base = _make_synthetic_trajectory(bsz=2, num_layers=6, num_queries=24, text_len=16, d_model=64)
+    enc_text = torch.randn(2, 10, 64)  # T_enc < T_logits (simulates max_text_len padding)
+    traj = DecoderTrajectory(
+        layer_logits=traj_base.layer_logits,
+        layer_boxes=traj_base.layer_boxes,
+        layer_hidden_states=traj_base.layer_hidden_states,
+        init_reference_points=traj_base.init_reference_points,
+        text_token_mask=traj_base.text_token_mask,
+        encoder_text_hidden_state=enc_text,
+    )
+
+    amc_plain = AMCDecoder(d_model=64, hidden_dim=32, refiner_hidden_dim=64, enable_semantic_calibrator=False)
+    amc_sem = AMCDecoder(d_model=64, hidden_dim=32, refiner_hidden_dim=64, enable_semantic_calibrator=True)
+    # Copy shared gate weights so halting expectation matches at step 0
+    amc_sem.gate.load_state_dict(amc_plain.gate.state_dict())
+
+    out_plain = amc_plain(traj)
+    out_sem = amc_sem(traj)
+    # Because semantic_query_net[-1] is zero-initialized, step-0 logits must match identically
+    assert torch.allclose(out_plain.final_logits, out_sem.final_logits, atol=1e-6)
+
+    # Full 256-D parameter budget must stay < 0.20M (< 0.12% of 172M frozen backbone)
+    amc_256 = AMCDecoder(d_model=256, hidden_dim=64, refiner_hidden_dim=128, enable_semantic_calibrator=True)
+    params_256 = sum(p.numel() for p in amc_256.parameters() if p.requires_grad)
+    assert params_256 < 200_000, f"Expected < 200k trainable params, got {params_256}"
+
+    criterion = AMCDecoderLoss(cls_loss_weight=2.0)
+    gt_boxes = [
+        torch.tensor([[0.5, 0.5, 0.2, 0.2], [0.2, 0.2, 0.1, 0.1]], dtype=torch.float32),
+        torch.tensor([[0.6, 0.6, 0.2, 0.2]], dtype=torch.float32),
+    ]
+    gt_tok_masks = [
+        torch.tensor(
+            [[0, 1, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]],
+            dtype=torch.float32,
+        ),
+        torch.tensor([[0, 0, 0, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.float32),
+    ]
+    eval_tok_masks = [
+        torch.tensor([False, True, False, True, False, True, False, False, False, False]),
+        torch.tensor([False, True, False, True, False, True, False, False, False, False]),
+    ]
+
+    losses = criterion(
+        out_sem,
+        traj,
+        gt_boxes,
+        gt_token_masks_list=gt_tok_masks,
+        eval_token_mask_list=eval_tok_masks,
+    )
+    assert torch.isfinite(losses["total_loss"]) and float(losses["loss_cls"].item()) > 0.0
+    losses["total_loss"].backward()
+    sem_grad = amc_sem.refiner.semantic_query_net[-1].weight.grad
+    assert sem_grad is not None and float(sem_grad.abs().sum().item()) > 0.0
+
+
+def test_coco_odinw_hardhatworkers_dataset_loader() -> None:
+    """Verify CocoDetectionDataset and resolve_odinw_split_annotation on synthetic ODinW layout."""
+    import json
+    import tempfile
+    from PIL import Image
+    from src.utils.datasets import CocoDetectionDataset, resolve_odinw_split_annotation
+
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_valid = Path(tmp) / "HardHatWorkers" / "raw" / "valid"
+        raw_valid.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 480), color=(120, 130, 140)).save(raw_valid / "worker_001.jpg")
+
+        coco_json = {
+            "images": [{"id": 10, "file_name": "worker_001.jpg", "width": 640, "height": 480}],
+            "categories": [
+                {"id": 0, "name": "workers"},
+                {"id": 1, "name": "head"},
+                {"id": 2, "name": "helmet"},
+                {"id": 3, "name": "person"},
+            ],
+            "annotations": [
+                {"id": 1, "image_id": 10, "category_id": 2, "bbox": [160, 60, 64, 48], "iscrowd": 0},
+                {"id": 2, "image_id": 10, "category_id": 1, "bbox": [320, 120, 64, 48], "iscrowd": 0},
+            ],
+        }
+        ann_path = raw_valid / "annotations_without_background.json"
+        ann_path.write_text(json.dumps(coco_json), encoding="utf-8")
+
+        found = resolve_odinw_split_annotation(tmp, "valid")
+        assert found == ann_path
+
+        ds = CocoDetectionDataset(found, class_names_override=["head", "helmet", "person"])
+        assert len(ds) == 1
+        assert ds.class_names == ["head", "helmet", "person"]
+        sample = ds[0]
+        assert sample.class_ids.tolist() == [1, 0]  # helmet -> 1, head -> 0
+        assert sample.boxes_cxcywh.shape == (2, 4)
+        assert (sample.boxes_cxcywh >= 0.0).all() and (sample.boxes_cxcywh <= 1.0).all()

@@ -219,33 +219,22 @@ class LLMDetBackboneExtractor(nn.Module):
         )
 
     @staticmethod
-    def aggregate_phrase_scores(
-        logits: torch.Tensor,
+    def match_label_token_spans(
         input_ids: torch.Tensor,
         tokenizer: Any,
         text_labels: Sequence[str],
-    ) -> torch.Tensor:
-        """Map token-level logits (..., T) to per-label probabilities (..., C) via max-pooling over label token spans.
-
-        This allows clean per-class evaluation and HMM observation extraction on open-vocabulary prompts.
-        """
-        probs = logits.sigmoid()
-        if probs.ndim < 2:
-            raise ValueError("Expected logits with at least 2 dimensions (..., T).")
-
-        # Fallback if tokenizer is unavailable: return max over all tokens as single score
+    ) -> list[list[int]]:
+        """Return token index spans in ``input_ids[0]`` for each phrase in ``text_labels``."""
         if tokenizer is None or len(text_labels) == 0:
-            return probs.max(dim=-1, keepdim=True).values
+            return []
 
-        # Identify positive token spans by matching each cleaned label's tokenized sub-sequence
-        # bounded by [CLS] (101), [SEP] (102), or '.' (1012) inside input_ids[0].
-        ids_seq = input_ids[0].tolist()
+        ids_seq = input_ids[0].tolist() if input_ids.ndim >= 2 else input_ids.tolist()
         boundary_ids = {
             getattr(tokenizer, "cls_token_id", 101),
             getattr(tokenizer, "sep_token_id", 102),
             1012,  # '.' separator in BERT
         }
-        per_class_probs: list[torch.Tensor] = []
+        spans: list[list[int]] = []
 
         for label in text_labels:
             clean_label = str(label).replace("_", " ").strip().lower()
@@ -267,8 +256,35 @@ class LLMDetBackboneExtractor(nn.Module):
                         if ids_seq[start : start + span_len] == label_ids:
                             matched_indices.extend(range(start, start + span_len))
                             break
-            if matched_indices:
-                idx_tensor = torch.tensor(matched_indices, dtype=torch.long, device=logits.device)
+            spans.append(matched_indices)
+        return spans
+
+    @staticmethod
+    def aggregate_phrase_scores(
+        logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        tokenizer: Any,
+        text_labels: Sequence[str],
+    ) -> torch.Tensor:
+        """Map token-level logits (..., T) to per-label probabilities (..., C) via max-pooling over label token spans.
+
+        This allows clean per-class evaluation and HMM observation extraction on open-vocabulary prompts.
+        """
+        probs = logits.sigmoid()
+        if probs.ndim < 2:
+            raise ValueError("Expected logits with at least 2 dimensions (..., T).")
+
+        # Fallback if tokenizer is unavailable: return max over all tokens as single score
+        if tokenizer is None or len(text_labels) == 0:
+            return probs.max(dim=-1, keepdim=True).values
+
+        spans = LLMDetBackboneExtractor.match_label_token_spans(input_ids, tokenizer, text_labels)
+        per_class_probs: list[torch.Tensor] = []
+
+        for matched_indices in spans:
+            valid_idx = [i for i in matched_indices if i < probs.shape[-1]]
+            if valid_idx:
+                idx_tensor = torch.tensor(valid_idx, dtype=torch.long, device=logits.device)
                 cls_prob = probs.index_select(-1, idx_tensor).max(dim=-1).values
             else:
                 cls_prob = probs.new_zeros(probs.shape[:-1])
