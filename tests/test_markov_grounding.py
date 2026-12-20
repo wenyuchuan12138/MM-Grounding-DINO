@@ -582,3 +582,43 @@ def test_universal_open_vocab_continuous_log_odds_tracker() -> None:
         dt_sec=0.125,
     )
     assert len(trs_coast) == 1 and trs_coast[0].is_occluded_coasting and trs_coast[0].category_label == "frisbee"
+
+
+def test_route1_markov_active_wbf_consensus_and_rois() -> None:
+    """Verify 6-layer Markov divergence Macro-ROI selection and coverage-normalized Bayesian WBF."""
+    from src.active_perception.markov_tta_wbf import (
+        ViewDetection,
+        cross_view_bayesian_wbf,
+        select_markov_macro_rois,
+    )
+
+    # 1. Uncertain small cluster in top-left quadrant -> must select a Macro-ROI covering top-left
+    layer_boxes = torch.zeros((6, 20, 4), dtype=torch.float32)
+    layer_boxes[:, :, :] = torch.tensor([0.20, 0.22, 0.04, 0.04])
+    layer_boxes[3, :10, :2] += 0.03  # Layer-4 -> Layer-6 spatial jitter on top-left cluster
+    phrase_probs = torch.full((20, 3), 0.01)
+    phrase_probs[:10, 0] = 0.25  # Uncertain non-background cluster
+
+    rois = select_markov_macro_rois(layer_boxes, phrase_probs, max_rois=2, roi_frac=0.54, min_cluster_energy=0.65)
+    assert len(rois) >= 1
+    rx1, ry1, rx2, ry2 = rois[0]
+    assert rx1 <= 0.20 <= rx2 and ry1 <= 0.22 <= ry2
+
+    # 2. Cross-view WBF: consensus object (seen in Global+Flip+ROI) must outrank single-view hallucination
+    view_regions = [(0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 0.54, 0.54)]
+    view_weights = [1.0, 0.95, 0.90]
+    dets = {
+        0: [
+            # Consensus true small object inside ROI (Global 0.40 + Flip 0.42 + ROI 0.72)
+            ViewDetection(np.array([0.15, 0.15, 0.21, 0.21], dtype=np.float32), 0.40, 0, 1.0, 0.85),
+            ViewDetection(np.array([0.152, 0.148, 0.212, 0.208], dtype=np.float32), 0.42, 1, 0.95, 0.88),
+            ViewDetection(np.array([0.151, 0.151, 0.209, 0.209], dtype=np.float32), 0.72, 2, 0.90, 0.94),
+            # Single-view hallucination outside ROI (Global 0.45 ONLY, absent in Flip!)
+            ViewDetection(np.array([0.75, 0.75, 0.85, 0.85], dtype=np.float32), 0.45, 0, 1.0, 0.60),
+        ]
+    }
+    boxes, scores, cids, w_arr = cross_view_bayesian_wbf(dets, view_regions, view_weights)
+    assert len(scores) == 2
+    # Consensus object (Q_WBF ~= 0.508, W ~= 0.89) must beat single-view hallucination (Q_WBF ~= 0.231, W ~= 0.31)
+    assert scores[0] > 0.45 and scores[1] < 0.26
+    assert w_arr[0] > 0.80 and w_arr[1] < 0.40
