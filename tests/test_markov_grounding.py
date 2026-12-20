@@ -418,3 +418,67 @@ def test_coco_odinw_hardhatworkers_dataset_loader() -> None:
         assert sample.class_ids.tolist() == [1, 0]  # helmet -> 1, head -> 0
         assert sample.boxes_cxcywh.shape == (2, 4)
         assert (sample.boxes_cxcywh >= 0.0).all() and (sample.boxes_cxcywh <= 1.0).all()
+
+
+def test_side_by_side_video_composer_and_flicker_monitor() -> None:
+    """Verify 1920x648 H.264-safe dual-panel composition, dashed occlusion rendering, and video export."""
+    import tempfile
+    import cv2
+    from scripts.render_side_by_side_videos import (
+        BaselineFlickerMonitor,
+        compose_comparison_frame,
+        render_left_baseline_panel,
+        render_right_markov_panel,
+        transcode_to_h264_if_available,
+    )
+    from src.markov_temporal.visibility_hmm import TrackBeliefState
+
+    mon = BaselineFlickerMonitor()
+    box = np.array([[100.0, 80.0, 140.0, 125.0]], dtype=np.float32)
+    mon.step(box, ["HELMET"])
+    mon.step(box + 6.0, ["NO HELMET"])  # Small motion + flip
+    flips, rate = mon.step(box + 10.0, ["HELMET"])  # Flip back
+    assert flips == 2 and abs(rate - 1.0) < 1e-6
+
+    frame_bgr = np.full((720, 1280, 3), 110, dtype=np.uint8)
+    left = render_left_baseline_panel(frame_bgr, box, ["NO HELMET"], np.array([0.34], dtype=np.float32))
+    tracks = [
+        TrackBeliefState(
+            track_id=1,
+            box_xyxy=np.array([100.0, 80.0, 140.0, 125.0], dtype=np.float32),
+            belief_present=0.95,
+            last_observability=0.84,
+            state_label="Present",
+            age_since_seen=0,
+            total_frames=5,
+        ),
+        TrackBeliefState(
+            track_id=2,
+            box_xyxy=np.array([420.0, 150.0, 470.0, 210.0], dtype=np.float32),
+            belief_present=0.53,
+            last_observability=0.09,
+            state_label="Unobservable",
+            age_since_seen=2,
+            total_frames=6,
+        ),
+    ]
+    right = render_right_markov_panel(frame_bgr, tracks, zoom_crops=[(600, 200, 820, 420)], vlm_track_ids={2})
+    composed = compose_comparison_frame(
+        left,
+        right,
+        video_name="05_backview_doorway_occlusion_12s.mp4",
+        timestamp_sec=4.2,
+        left_stats={"num_boxes": 1, "flips": 2, "flicker_rate": 0.4},
+        right_stats={"num_tracks": 2, "committed_flips": 0, "committed_rate": 0.0, "tristate_rate": 0.05, "total_zooms": 3},
+    )
+    assert composed.shape == (648, 1920, 3)
+
+    with tempfile.TemporaryDirectory() as td:
+        raw_p = Path(td) / "_raw.mp4"
+        fin_p = Path(td) / "compare_out.mp4"
+        vw = cv2.VideoWriter(str(raw_p), cv2.VideoWriter_fourcc(*"mp4v"), 8.0, (1920, 648))
+        vw.write(composed)
+        vw.write(composed)
+        vw.release()
+        transcode_to_h264_if_available(raw_p, fin_p)
+        assert fin_p.is_file() and fin_p.stat().st_size > 0

@@ -54,6 +54,33 @@ def _box_iou_xyxy_np(a: np.ndarray, b: np.ndarray) -> float:
     return inter / union
 
 
+def _track_association_score_np(a: np.ndarray, b: np.ndarray) -> float:
+    """Motion-tolerant association similarity for small head/helmet boxes across sampled frames."""
+    iou = _box_iou_xyxy_np(a, b)
+    wa = max(1.0, float(a[2] - a[0]))
+    ha = max(1.0, float(a[3] - a[1]))
+    wb = max(1.0, float(b[2] - b[0]))
+    hb = max(1.0, float(b[3] - b[1]))
+
+    area_a = wa * ha
+    area_b = wb * hb
+    size_ratio = min(area_a, area_b) / max(area_a, area_b, 1e-6)
+    if size_ratio < 0.28:
+        return iou
+
+    cxa, cya = 0.5 * (float(a[0]) + float(a[2])), 0.5 * (float(a[1]) + float(a[3]))
+    cxb, cyb = 0.5 * (float(b[0]) + float(b[2])), 0.5 * (float(b[1]) + float(b[3]))
+    dist = math.hypot(cxa - cxb, cya - cyb)
+    ref_size = max(0.25 * (wa + ha + wb + hb), 16.0)
+    if dist > 1.35 * ref_size:
+        return iou
+
+    pad = 0.35 * ref_size
+    pa = np.array([a[0] - pad, a[1] - pad, a[2] + pad, a[3] + pad], dtype=np.float32)
+    pb = np.array([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad], dtype=np.float32)
+    return max(iou, 0.85 * _box_iou_xyxy_np(pa, pb))
+
+
 @dataclass
 class TrackBeliefState:
     """Persistent HMM belief state for a single tracked target across video frames."""
@@ -183,7 +210,7 @@ class MultiTrackHMMManager:
             for r, tid in enumerate(active_ids):
                 t_box = self.tracks[tid].box_xyxy
                 for c in range(len(boxes_xyxy)):
-                    iou_matrix[r, c] = _box_iou_xyxy_np(t_box, boxes_xyxy[c])
+                    iou_matrix[r, c] = _track_association_score_np(t_box, boxes_xyxy[c])
 
             row_ind, col_ind = linear_sum_assignment(-iou_matrix)
             for r, c in zip(row_ind, col_ind):
