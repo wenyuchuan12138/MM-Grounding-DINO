@@ -482,3 +482,95 @@ def test_side_by_side_video_composer_and_flicker_monitor() -> None:
         vw.release()
         transcode_to_h264_if_available(raw_p, fin_p)
         assert fin_p.is_file() and fin_p.stat().st_size > 0
+
+
+def test_universal_amc_scale_invariance_and_orthogonal_QW() -> None:
+    """Verify category-agnostic UniversalAMCDecoder (<25K params), Q_i scale blindness, and W_i occlusion loss."""
+    from src.markov_decoder.universal_amc import UniversalAMCDecoder, UniversalAMCLoss
+
+    u_amc = UniversalAMCDecoder(hidden_dim=48, sigma_grid=0.012)
+    n_params = sum(p.numel() for p in u_amc.parameters() if p.requires_grad)
+    assert n_params < 25_000, f"Expected ultra-compact <25K universal params, got {n_params}"
+
+    # Construct two trajectories with zero step jitter: query 0 is tiny (0.015x0.015), query 1 is large (0.30x0.30)
+    boxes = torch.zeros((1, 6, 2, 4), dtype=torch.float32)
+    boxes[:, :, 0, :] = torch.tensor([0.20, 0.20, 0.015, 0.015])
+    boxes[:, :, 1, :] = torch.tensor([0.70, 0.70, 0.300, 0.300])
+    init_ref = boxes[:, 0].clone()
+    logits = torch.full((1, 6, 2, 6), -3.0)
+    logits[:, :, :, 1] = 2.0
+    mask = torch.ones((1, 6), dtype=torch.bool)
+
+    traj = DecoderTrajectory(
+        layer_logits=logits,
+        layer_boxes=boxes,
+        layer_hidden_states=None,
+        init_reference_points=init_ref,
+        text_token_mask=mask,
+    )
+    out = u_amc(traj)
+    # Because Q_i excludes log_footprint and uses NWD, stationary tiny and large objects have identical Q_i!
+    assert torch.allclose(out.objectness_Q[0, 0], out.objectness_Q[0, 1], atol=1e-5)
+
+    criterion = UniversalAMCLoss(sigma_grid=0.012, occlusion_prob=1.0)
+    u_amc.train()
+    out_tr = u_amc(traj)
+    gt_boxes = [torch.tensor([[0.20, 0.20, 0.015, 0.015], [0.70, 0.70, 0.30, 0.30]])]
+    gt_tok = [torch.tensor([[0, 1, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]], dtype=torch.float32)]
+    ev_tok = [torch.tensor([False, True, True, True, False, False])]
+    losses = criterion(u_amc, out_tr, traj, gt_boxes, gt_token_masks_list=gt_tok, eval_token_mask_list=ev_tok)
+    assert torch.isfinite(losses["total_loss"])
+    losses["total_loss"].backward()
+    assert u_amc.raw_beta_Q.grad is not None
+
+
+def test_universal_open_vocab_continuous_log_odds_tracker() -> None:
+    """Verify arbitrary open-vocab tracking, distant small target voting, Visual Re-ID, and occlusion hold."""
+    from src.markov_temporal.universal_tracker import UniversalOpenVocabTracker
+
+    prompts = ["dog", "frisbee", "backpack", "car"]
+    tracker = UniversalOpenVocabTracker(class_names=prompts, tau_mem_sec=2.5, max_zooms_per_track=1)
+
+    emb_dog = np.zeros((256,), dtype=np.float32)
+    emb_dog[0] = 1.0
+
+    # Distant 14x14 target ('frisbee' idx=1) moving 12px/frame with moderate evidence W=0.42
+    for step_i in range(4):
+        bx = np.array([[100.0 + step_i * 12.0, 150.0, 114.0 + step_i * 12.0, 164.0]], dtype=np.float32)
+        probs = np.array([[0.04, 0.42, 0.03, 0.02]], dtype=np.float32)
+        trs = tracker.step(
+            boxes_xyxy=bx,
+            class_probs=probs,
+            objectness_Q=np.array([0.85], dtype=np.float32),
+            evidence_W=np.array([0.42], dtype=np.float32),
+            query_embeddings=emb_dog[None, :],
+            dt_sec=0.125,
+        )
+        assert len(trs) == 1 and trs[0].track_id == 1
+        assert trs[0].category_label == "frisbee"
+        assert not trs[0].is_occluded_coasting
+
+    assert trs[0].confidence > 0.88
+
+    # Frame 5: Heavily occluded noisy glimpse (wrong class 'backpack'=0.30, but very low W=0.06)
+    bx_occ = np.array([[148.0, 150.0, 162.0, 164.0]], dtype=np.float32)
+    probs_noisy = np.array([[0.05, 0.12, 0.30, 0.05]], dtype=np.float32)
+    trs_noisy = tracker.step(
+        boxes_xyxy=bx_occ,
+        class_probs=probs_noisy,
+        objectness_Q=np.array([0.60], dtype=np.float32),
+        evidence_W=np.array([0.06], dtype=np.float32),
+        query_embeddings=emb_dog[None, :],
+        dt_sec=0.125,
+    )
+    assert trs_noisy[0].category_label == "frisbee", "Low W_t must protect accumulated log-odds from occlusion noise"
+
+    # Frame 6: Total occlusion (0 detections) -> smooth coasting
+    trs_coast = tracker.step(
+        boxes_xyxy=np.zeros((0, 4), dtype=np.float32),
+        class_probs=np.zeros((0, 4), dtype=np.float32),
+        objectness_Q=np.zeros((0,), dtype=np.float32),
+        evidence_W=np.zeros((0,), dtype=np.float32),
+        dt_sec=0.125,
+    )
+    assert len(trs_coast) == 1 and trs_coast[0].is_occluded_coasting and trs_coast[0].category_label == "frisbee"

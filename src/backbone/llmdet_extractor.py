@@ -25,7 +25,7 @@ class DecoderTrajectory:
 
     layer_logits: torch.Tensor          # (B, L, Q, T) raw token logits per decoder layer
     layer_boxes: torch.Tensor           # (B, L, Q, 4) normalized (cx, cy, w, h) per decoder layer
-    layer_hidden_states: torch.Tensor   # (B, L, Q, D) decoder query embeddings per layer
+    layer_hidden_states: torch.Tensor | None  # (B, L, Q, D) decoder query embeddings per layer
     init_reference_points: torch.Tensor  # (B, Q, 4) initial query selection boxes before layer 1
     text_token_mask: torch.Tensor       # (B, T) bool mask for valid text tokens
     input_ids: torch.Tensor | None = None

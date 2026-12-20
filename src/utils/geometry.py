@@ -91,6 +91,48 @@ def pairwise_giou_cxcywh(boxes1: torch.Tensor, boxes2: torch.Tensor, eps: float 
     return (iou - (enc_area - union) / enc_area).clamp(min=-1.0, max=1.0)
 
 
+def paired_nwd_cxcywh(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+    sigma_grid: float = 0.012,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Elementwise Resolution-Floor-Regularized Normalized Wasserstein Distance in (0, 1].
+
+    Eliminates IoU's unfair sensitivity to sub-grid (1-2 px) jitter on small/distant objects
+    while still strongly penalizing large chaotic displacements of false-positive queries.
+    """
+    dcx = boxes1[..., 0] - boxes2[..., 0]
+    dcy = boxes1[..., 1] - boxes2[..., 1]
+    dw = boxes1[..., 2].clamp(min=0.0) - boxes2[..., 2].clamp(min=0.0)
+    dh = boxes1[..., 3].clamp(min=0.0) - boxes2[..., 3].clamp(min=0.0)
+
+    w2_sq = dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh)
+    scale_sq = 0.5 * (
+        boxes1[..., 2].clamp(min=0.0) ** 2
+        + boxes1[..., 3].clamp(min=0.0) ** 2
+        + boxes2[..., 2].clamp(min=0.0) ** 2
+        + boxes2[..., 3].clamp(min=0.0) ** 2
+    ) + (sigma_grid * sigma_grid)
+    dist = torch.sqrt(w2_sq + eps) / torch.sqrt(scale_sq + eps)
+    return torch.exp(-dist).clamp(min=1e-6, max=1.0)
+
+
+def pairwise_nwd_cxcywh(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+    sigma_grid: float = 0.012,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Pairwise Normalized Wasserstein Distance matrix of shape (..., N, M) for cxcywh boxes."""
+    if boxes1.numel() == 0 or boxes2.numel() == 0:
+        return boxes1.new_zeros((*boxes1.shape[:-2], boxes1.shape[-2], boxes2.shape[-2]))
+
+    b1 = boxes1.unsqueeze(-2)  # (..., N, 1, 4)
+    b2 = boxes2.unsqueeze(-3)  # (..., 1, M, 4)
+    return paired_nwd_cxcywh(b1, b2, sigma_grid=sigma_grid, eps=eps)
+
+
 def binary_kl_divergence(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Mean Bernoulli KL divergence D_KL(p || q) across the last dimension (text tokens / classes).
 
