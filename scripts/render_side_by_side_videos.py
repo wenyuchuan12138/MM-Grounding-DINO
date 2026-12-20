@@ -704,7 +704,7 @@ def process_single_video(
         # Card 1 (Q_i): Scale-unbiased objectness gating — rejects background clutter without penalizing distant 12px targets!
         u_cal_probs = universal_amc.calibrate_image_scores(u_probs, q_gate_vals)
         u_max, _ = u_cal_probs.max(dim=-1)
-        u_keep = torch.where((u_max >= args.score_threshold) & (q_gate_vals >= 0.25))[0]
+        u_keep = torch.where(u_max >= args.score_threshold)[0]
         if u_keep.numel() > 1:
             u_keep = u_keep[nms(u_boxes_px[u_keep], u_max[u_keep], 0.50)]
 
@@ -860,7 +860,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--prompts",
         type=str,
-        default="helmet,head,traffic cone,excavator",
+        default="helmet,head",
         help="Comma-separated arbitrary open-vocabulary prompts to detect and track.",
     )
     parser.add_argument("--backbone", type=str, default="mm_gdino_c3", choices=list(BACKBONE_REGISTRY.keys()))

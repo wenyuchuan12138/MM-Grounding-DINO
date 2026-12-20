@@ -332,8 +332,8 @@ class UniversalAMCDecoder(nn.Module):
 
         final_logits = (
             fused_logits
-            + self.lambda_momentum.clamp(-0.6, 0.6) * climb_delta
-            + self.lambda_sharpen.clamp(-0.5, 0.5) * contrast_delta
+            + self.lambda_momentum.clamp(-0.35, 0.35) * climb_delta
+            + self.lambda_sharpen.clamp(-0.08, 0.08) * contrast_delta
         )
 
         return UniversalAMCOutput(
@@ -518,33 +518,38 @@ class UniversalAMCLoss(nn.Module):
                 neg_scores = peak_scores_b.masked_fill(~bg_mask, -1.0)
                 num_neg = min(max(24, int(q_idx.numel()) * 4), int(bg_mask.sum().item()))
 
-                # 2. Card 1 Supervision (Q_i: Scale-Unbiased Objectness Gate!)
-                # Even tiny matched GT objects receive high target >= 0.80 based on scale-invariant NWD!
-                q_target = torch.zeros((num_queries,), device=device, dtype=dtype)
-                q_target[q_idx] = f_nwd.detach().clamp(0.80, 1.0)
-                eval_idx = torch.cat([q_idx, torch.topk(neg_scores, k=num_neg).indices], dim=0) if num_neg > 0 else q_idx
-                q_losses.append(
-                    F.binary_cross_entropy(q_all[b, eval_idx].clamp(1e-5, 1.0 - 1e-5), q_target[eval_idx])
-                )
-
-                # 3. End-to-End Calibrated Score Ranking Loss (teaches beta_Q, lambda_momentum, lambda_sharpen)
-                gated_scores_b = (probs_b * (q_all[b].clamp(1e-4, 1.0).unsqueeze(-1) ** beta_q)).clamp(1e-5, 1.0 - 1e-5)
-                if gt_tok_b is not None and gt_tok_b.numel() > 0:
-                    t_m = min(gated_scores_b.shape[-1], gt_tok_b.shape[-1])
-                    active_cols = (
-                        torch.where(eval_token_mask_list[b][:t_m].to(device).bool())[0]
-                        if eval_token_mask_list is not None
-                        else torch.arange(t_m, device=device)
+                # 2. Card 1 Supervision (Q_i: 1:1 Balanced Pos/Neg Scale-Unbiased Objectness Gate!)
+                # Balanced pos/neg mean prevents Q_i collapse regardless of how many classes or negatives exist.
+                q_pos_target = f_nwd.detach().clamp(0.80, 1.0)
+                loss_q_pos = F.binary_cross_entropy(q_all[b, q_idx].clamp(1e-5, 1.0 - 1e-5), q_pos_target)
+                if num_neg > 0:
+                    neg_idx = torch.topk(neg_scores, k=num_neg).indices
+                    loss_q_neg = F.binary_cross_entropy(
+                        q_all[b, neg_idx].clamp(1e-5, 1.0 - 1e-5),
+                        torch.zeros((num_neg,), device=device, dtype=dtype),
                     )
-                    if active_cols.numel() > 0:
-                        cls_target = torch.zeros((num_queries, t_m), device=device, dtype=dtype)
-                        cls_target[q_idx] = gt_tok_b[gt_idx, :t_m]
-                        pred_sub = gated_scores_b[eval_idx][:, active_cols]
-                        tgt_sub = cls_target[eval_idx][:, active_cols]
-                        p_t = pred_sub * tgt_sub + (1.0 - pred_sub) * (1.0 - tgt_sub)
-                        alpha_t = 0.25 * tgt_sub + 0.75 * (1.0 - tgt_sub)
-                        bce = F.binary_cross_entropy(pred_sub, tgt_sub, reduction="none")
-                        rank_losses.append((alpha_t * ((1.0 - p_t) ** 2.0) * bce).sum(dim=-1).mean())
+                    q_losses.append(0.5 * loss_q_pos + 0.5 * loss_q_neg)
+                else:
+                    neg_idx = torch.empty((0,), dtype=torch.long, device=device)
+                    q_losses.append(loss_q_pos)
+
+                # 3. Pairwise Ranking Loss (directly optimizes mAP precision-recall ordering without crushing scores!)
+                # Compares calibrated positive query scores against hard-negative query scores.
+                gated_probs_b = probs_b * (q_all[b].detach().clamp(1e-4, 1.0).unsqueeze(-1) ** beta_q)
+                if gt_tok_b is not None and gt_tok_b.numel() > 0:
+                    t_m = min(gated_probs_b.shape[-1], gt_tok_b.shape[-1])
+                    pos_tok_mask = gt_tok_b[gt_idx, :t_m]  # (K, t_m)
+                    pos_scores = (gated_probs_b[q_idx, :t_m] * pos_tok_mask).sum(dim=-1) / pos_tok_mask.sum(dim=-1).clamp(min=1.0)
+                else:
+                    pos_scores = gated_probs_b[q_idx].max(dim=-1).values
+
+                if neg_idx.numel() > 0:
+                    neg_peak_scores = gated_probs_b[neg_idx].max(dim=-1).values
+                    # Pairwise margin ranking: push every positive score above every hard-negative score
+                    pair_diff = neg_peak_scores[None, :] - pos_scores[:, None] + 0.15  # (K, num_neg)
+                    rank_losses.append(F.softplus(pair_diff * 4.0).mean() / 4.0)
+                else:
+                    rank_losses.append((1.0 - pos_scores).mean())
 
                 # 4. Card 2 Supervision (W_i: Single-Frame Sensor Evidence Weight + Self-Supervised Occlusion Contrast)
                 with torch.no_grad():
