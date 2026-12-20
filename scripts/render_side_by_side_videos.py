@@ -1,21 +1,17 @@
-"""Universal Open-Vocabulary Side-by-Side Video Comparison Renderer.
+"""Route 1 Zero-Training Universal Open-Vocabulary Side-by-Side Video Comparison Renderer.
 
 Compares on ANY real-world video with ANY arbitrary open-vocabulary prompt list ``--prompts``:
-    - Left Panel:  Original Paper Model (Frozen MM-Grounding-DINO-T(c3), single-frame Layer-6 output)
-    - Right Panel: Universal Markov-Grounding-DINO (COCO-80 trained UniversalAMCDecoder [Q_i + W_i]
-                   + Continuous-Time Log-Odds Filter + Frozen 256-D Visual Cosine Re-ID + Bounded POMDP)
+    - Left Panel:  Original Paper Model (Frozen MM-Grounding-DINO-T(c3), single-frame Layer-6)
+    - Right Panel: Route 1 Zero-Training Markov-Grounding-DINO (6-Layer Markov Epistemic Divergence
+                   Macro-ROI + Horizontal Flip -> Coverage-Normalized Bayesian WBF [Q_WBF + W_i]
+                   -> Continuous-Time Log-Odds + Frozen 256-D Visual Cosine Re-ID Tracker)
 
-Zero domain-specific hacks:
-    - Uses ONLY the general COCO-80 trained ~14K-parameter UniversalAMCDecoder weights (auto-trained on
-      COCO everyday objects if not already cached — never trained on hard-hat datasets!).
-    - Works for any user-specified vocabulary (e.g. ``--prompts "helmet,head,traffic cone,excavator"``
-      or ``--prompts "person,backpack,car,bicycle"``).
+Zero training required (0 trained parameters, 100% generalist open-vocabulary).
 """
 
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import math
 import shutil
@@ -35,33 +31,24 @@ import numpy as np
 import torch
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
-from torch.utils.data import Subset
 from torchvision.ops import nms
 from tqdm import tqdm
 
 from scripts.eval_odinw_hardhatworkers import BACKBONE_REGISTRY
-from scripts.train_and_eval_universal_ovd import (
-    cache_universal_trajectories,
-    ensure_coco_val2017,
-    set_seed,
-    train_universal_amc_on_coco,
-)
+from src.active_perception.markov_tta_wbf import MarkovActiveWBFDetector
 from src.backbone.llmdet_extractor import LLMDetBackboneExtractor
-from src.markov_decoder.universal_amc import UniversalAMCDecoder
 from src.markov_temporal.universal_tracker import (
     UniversalOpenVocabTracker,
     UniversalTrack,
     box_iou_xyxy_np,
     box_nwd_xyxy_np,
 )
-from src.pomdp_router.router import POMDPActiveRouter
-from src.utils.datasets import CocoDetectionDataset, load_yaml_config
 from src.utils.geometry import box_cxcywh_to_xyxy
 
 
 # Crisp BGR palette for general open-vocabulary categories
 COLOR_OCCLUDED = (20, 175, 250)   # Amber/Orange dashed (Occluded Coasting)
-COLOR_CYAN = (235, 215, 20)       # POMDP Zoom Refined Corner Highlight
+COLOR_CYAN = (235, 215, 20)       # Subtle Macro-ROI indicator
 COLOR_BG_DARK = (24, 28, 36)
 COLOR_PANEL_DIV = (65, 75, 92)
 COLOR_TEXT_LIGHT = (242, 245, 248)
@@ -80,7 +67,6 @@ GENERAL_PALETTE_BGR = [
 
 
 def get_category_color_bgr(label: str, cls_idx: int) -> tuple[int, int, int]:
-    """Deterministic high-contrast BGR color for any open-vocabulary phrase."""
     clean = label.strip().lower()
     if clean in {"head", "bare head", "no helmet", "without helmet"}:
         return (50, 55, 235)
@@ -96,7 +82,7 @@ def get_category_color_bgr(label: str, cls_idx: int) -> tuple[int, int, int]:
 def format_display_label(label: str) -> str:
     clean = label.strip().lower()
     if clean == "head":
-        return "BARE HEAD"
+        return "NO HELMET"
     return label.strip().upper()
 
 
@@ -302,24 +288,6 @@ def draw_label_pill(
     cv2.putText(img, text, (rx1 + 4, ry2 - 4), font, font_scale, text_color, thickness, lineType=cv2.LINE_AA)
 
 
-def draw_compact_zoom_highlight(img: np.ndarray, box_xyxy_panel: tuple[int, int, int, int]) -> None:
-    x1, y1, x2, y2 = box_xyxy_panel
-    h, w = img.shape[:2]
-    pad = 5
-    zx1, zy1 = max(2, x1 - pad), max(2, y1 - pad)
-    zx2, zy2 = min(w - 3, x2 + pad), min(h - 3, y2 + pad)
-    blen = max(5, min(10, (zx2 - zx1) // 3, (zy2 - zy1) // 3))
-    corners = [
-        ((zx1, zy1), (zx1 + blen, zy1), (zx1, zy1 + blen)),
-        ((zx2, zy1), (zx2 - blen, zy1), (zx2, zy1 + blen)),
-        ((zx1, zy2), (zx1 + blen, zy2), (zx1, zy2 - blen)),
-        ((zx2, zy2), (zx2 - blen, zy2), (zx2, zy2 - blen)),
-    ]
-    for c0, c1, c2 in corners:
-        cv2.line(img, c0, c1, COLOR_CYAN, 2, lineType=cv2.LINE_AA)
-        cv2.line(img, c0, c2, COLOR_CYAN, 2, lineType=cv2.LINE_AA)
-
-
 def render_left_baseline_panel(
     frame_bgr: np.ndarray,
     boxes_xyxy: np.ndarray,
@@ -369,12 +337,8 @@ def render_right_universal_panel(
         if x2 <= x1 + 2 or y2 <= y1 + 2:
             continue
 
-        if tr.zoom_refined_this_frame:
-            draw_compact_zoom_highlight(panel, (x1, y1, x2, y2))
-
         disp_lbl = format_display_label(tr.category_label)
         conf_pct = int(round(100.0 * tr.confidence))
-        zoom_tag = " [ZOOM]" if tr.zoom_refined_this_frame else ""
 
         if tr.is_occluded_coasting:
             draw_dashed_rect(panel, (x1, y1), (x2, y2), COLOR_OCCLUDED, thickness=2, dash_len=6)
@@ -393,13 +357,12 @@ def render_right_universal_panel(
         else:
             color = get_category_color_bgr(tr.category_label, tr.best_class_idx)
             cv2.rectangle(panel, (x1, y1), (x2, y2), color, 2, lineType=cv2.LINE_AA)
-            tag = f"#{tr.track_id} {disp_lbl} {conf_pct}%{zoom_tag}"
+            tag = f"#{tr.track_id} {disp_lbl} {conf_pct}%"
             draw_label_pill(panel, tag, x1, y1 - 2, color, font_scale=0.41, placed_pills=placed_pills, box_bottom_y=y2)
 
     return panel
 
 
-# Keep backward-compatible alias for unit test imports
 def render_right_markov_panel(
     frame_bgr: np.ndarray,
     tracks: list[Any],
@@ -443,10 +406,10 @@ def compose_comparison_frame(
     font = cv2.FONT_HERSHEY_SIMPLEX
     cv2.putText(
         canvas,
-        "Paper Baseline: Frozen MM-Grounding-DINO [Single-Frame Layer-6]",
+        "Paper Baseline: Frozen MM-Grounding-DINO-T(c3) [Single-Frame Layer-6]",
         (18, 24),
         font,
-        0.56,
+        0.55,
         (140, 175, 255),
         1,
         lineType=cv2.LINE_AA,
@@ -464,17 +427,17 @@ def compose_comparison_frame(
 
     cv2.putText(
         canvas,
-        "Ours: Universal Open-Vocab Markov-DINO [COCO-Trained Q_i/W_i + Continuous Log-Odds + Visual Re-ID]",
+        "Ours (Route 1 Zero-Shot): Markov Active WBF [Q_WBF + W_i] + Continuous Log-Odds Tracker",
         (panel_w + 18, 24),
         font,
-        0.51,
+        0.52,
         (120, 235, 150),
         1,
         lineType=cv2.LINE_AA,
     )
     cv2.putText(
         canvas,
-        f"Tracks: {right_stats['num_tracks']}  |  Label Flips: {right_stats['committed_flips']} ({100.0*right_stats['committed_rate']:.1f}%)  |  Occluded Holds: {right_stats.get('occluded_holds', 0)}  |  Bounded Zooms: {right_stats['total_zooms']}",
+        f"Tracks: {right_stats['num_tracks']}  |  Label Flips: {right_stats['committed_flips']} ({100.0*right_stats['committed_rate']:.1f}%)  |  Occluded Holds: {right_stats.get('occluded_holds', 0)}  |  Avg Views: {right_stats.get('avg_views', 2.0):.1f}",
         (panel_w + 18, 46),
         font,
         0.45,
@@ -489,7 +452,7 @@ def compose_comparison_frame(
         prompt_str = prompt_str[:51] + "..."
     cv2.putText(
         canvas,
-        f"Video: {video_name}  |  t={timestamp_sec:04.1f}s  |  Prompts: [{prompt_str}]",
+        f"Video: {video_name}  |  t={timestamp_sec:04.1f}s  |  0 Trained Params  |  Prompts: [{prompt_str}]",
         (18, by),
         font,
         0.45,
@@ -498,7 +461,6 @@ def compose_comparison_frame(
         lineType=cv2.LINE_AA,
     )
 
-    # Dynamic open-vocabulary color legend on bottom right
     lx = panel_w + 18
     if prompts_used:
         for idx, p_lbl in enumerate(list(prompts_used)[:4]):
@@ -546,45 +508,74 @@ def transcode_to_h264_if_available(raw_mp4: Path, final_mp4: Path) -> None:
         shutil.move(str(raw_mp4), str(final_mp4))
 
 
-def load_or_bootstrap_coco_universal_amc(
-    backbone_tag: str,
-    extractor: LLMDetBackboneExtractor,
-    device: str,
-    data_root: Path,
-    ckpt_dir: Path,
-) -> UniversalAMCDecoder:
-    """Load COCO-80 trained UniversalAMCDecoder, or bootstrap it on general COCO everyday objects (~90s)."""
-    universal_amc = UniversalAMCDecoder(hidden_dim=48, sigma_grid=0.012).to(device)
-    ckpt_path = ckpt_dir / f"universal_amc_{backbone_tag}.pt"
+def merge_wbf_cross_class_objects(
+    boxes_px: np.ndarray,     # (M, 4)
+    scores: np.ndarray,       # (M,)
+    class_ids: np.ndarray,    # (M,)
+    w_arr: np.ndarray,        # (M,)
+    num_classes: int,
+    min_score: float,
+    merge_iou: float = 0.52,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Group overlapping multi-class WBF detections on the same physical object into unified (C,) probability vectors."""
+    keep = np.where(scores >= min_score)[0]
+    if len(keep) == 0:
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0, num_classes), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+        )
 
-    if ckpt_path.is_file():
-        ckpt = torch.load(ckpt_path, map_location=device)
-        universal_amc.load_state_dict(ckpt["universal_amc_state_dict"])
-        universal_amc.eval()
-        print(f"[Universal Model] Loaded general COCO-80 UniversalAMCDecoder weights: {ckpt_path}", flush=True)
-        return universal_amc
+    order = keep[np.argsort(-scores[keep])]
+    entities: list[dict[str, Any]] = []
 
-    print(
-        f"[Universal Model] {ckpt_path} not found -> auto-training category-agnostic UniversalAMCDecoder "
-        f"on general COCO-80 everyday objects (zero target-domain fine-tuning!)...",
-        flush=True,
-    )
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    coco_ann, coco_img_dir = ensure_coco_val2017(data_root)
-    coco_ds = CocoDetectionDataset(coco_ann, img_dir=coco_img_dir, max_samples=520, shuffle_seed=2026)
-    tr_sub = Subset(coco_ds, list(range(0, 420)))
-    mon_sub = Subset(coco_ds, list(range(420, len(coco_ds))))
+    for idx in order:
+        bx = boxes_px[idx]
+        sc = float(scores[idx])
+        cid = int(class_ids[idx])
+        wv = float(w_arr[idx])
 
-    tr_cache = cache_universal_trajectories(extractor, tr_sub, coco_ds.class_names, 4, device, "Caching COCO-80 Train")
-    mon_cache = cache_universal_trajectories(extractor, mon_sub, coco_ds.class_names, 4, device, "Caching COCO-80 Monitor")
-    train_universal_amc_on_coco(universal_amc, tr_cache, mon_cache, epochs=15, lr=1.5e-3, device=device, save_path=ckpt_path)
+        matched_e = None
+        for ent in entities:
+            if box_iou_xyxy_np(bx, ent["box"]) >= merge_iou:
+                matched_e = ent
+                break
 
-    del tr_cache, mon_cache
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    universal_amc.eval()
-    return universal_amc
+        if matched_e is not None:
+            matched_e["probs"][cid] = max(matched_e["probs"][cid], sc)
+            matched_e["w"] = max(matched_e["w"], wv)
+        else:
+            probs = np.full((num_classes,), 0.02, dtype=np.float32)
+            probs[cid] = sc
+            entities.append({"box": bx.copy(), "probs": probs, "q": sc, "w": wv})
+
+    out_boxes = np.stack([e["box"] for e in entities], axis=0).astype(np.float32)
+    out_probs = np.stack([e["probs"] for e in entities], axis=0).astype(np.float32)
+    out_q = np.array([e["q"] for e in entities], dtype=np.float32)
+    out_w = np.array([e["w"] for e in entities], dtype=np.float32)
+    return out_boxes, out_probs, out_q, out_w
+
+
+def match_embeddings_for_fused_boxes(
+    fused_boxes_px: np.ndarray,       # (N, 4)
+    global_boxes_px: np.ndarray,      # (Q, 4)
+    global_embs: np.ndarray | None,   # (Q, D)
+) -> np.ndarray | None:
+    """Retrieve nearest frozen Layer-6 256-D query embedding for each fused WBF box (for Visual Re-ID)."""
+    if global_embs is None or len(fused_boxes_px) == 0 or len(global_boxes_px) == 0:
+        return None
+    out = np.zeros((len(fused_boxes_px), global_embs.shape[-1]), dtype=np.float32)
+    for i, fb in enumerate(fused_boxes_px):
+        best_j = 0
+        best_sim = -1.0
+        for j in range(len(global_boxes_px)):
+            sim = box_nwd_xyxy_np(fb, global_boxes_px[j], sigma_px=16.0)
+            if sim > best_sim:
+                best_sim = sim
+                best_j = j
+        out[i] = global_embs[best_j]
+    return out
 
 
 def compute_track_label_flips(tracks_history: dict[int, list[str]]) -> tuple[int, float]:
@@ -605,7 +596,7 @@ def process_single_video(
     vpath: Path,
     prompts: list[str],
     extractor: LLMDetBackboneExtractor,
-    universal_amc: UniversalAMCDecoder,
+    active_detector: MarkovActiveWBFDetector,
     args: argparse.Namespace,
     out_dir: Path,
 ) -> dict[str, Any]:
@@ -626,12 +617,10 @@ def process_single_video(
         class_names=prompts,
         tau_mem_sec=2.5,
         max_coast_sec=1.0,
-        focal_prior_threshold=args.score_threshold,
-        assoc_threshold=0.36,
-        max_zooms_per_track=1,
+        focal_prior_threshold=args.wbf_threshold,
+        assoc_threshold=0.35,
     )
-    router = POMDPActiveRouter(zoom_crop_scale=2.5, zoom_min_size_px=210)
-    baseline_monitor = BaselineFlickerMonitor(assoc_threshold=0.36, max_missed=max(4, int(round(0.8 * out_fps))))
+    baseline_monitor = BaselineFlickerMonitor(assoc_threshold=0.35, max_missed=max(4, int(round(0.8 * out_fps))))
 
     raw_tmp_mp4 = out_dir / f"_raw_compare_{vpath.stem}.mp4"
     final_mp4 = out_dir / f"compare_{vpath.stem}.mp4"
@@ -642,14 +631,14 @@ def process_single_video(
     use_fp16 = args.device.startswith("cuda")
     tokenizer = getattr(extractor.processor, "tokenizer", None)
     track_histories: dict[int, list[str]] = {}
-    total_zooms = 0
+    total_views = 0
     total_occluded_holds = 0
     best_snap_score = -1.0
     best_snap_frame: np.ndarray | None = None
 
     src_idx = 0
     processed = 0
-    pbar = tqdm(total=est_frames, desc=f"Rendering {vpath.name} ({out_fps:.1f} fps, {len(prompts)} prompts)")
+    pbar = tqdm(total=est_frames, desc=f"Rendering {vpath.name} ({out_fps:.1f} fps, Route 1 Zero-Shot)")
 
     while cap.isOpened():
         if args.max_frames and processed >= args.max_frames:
@@ -662,27 +651,25 @@ def process_single_video(
             continue
 
         orig_h, orig_w = frame_bgr.shape[:2]
-        img_area = float(max(orig_w * orig_h, 1))
         pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
 
-        # Single shared frozen backbone forward pass for ANY open-vocabulary prompt list
-        inputs = extractor.prepare_inputs(pil_img, prompts, device=args.device)
+        # 1. Shared Global Pass (used for Left Panel Baseline AND reused inside Route 1 Active WBF!)
+        g_in = extractor.prepare_inputs(pil_img, prompts, device=args.device)
         with torch.amp.autocast("cuda", enabled=use_fp16):
-            traj = extractor(
-                pixel_values=inputs["pixel_values"],
-                input_ids=inputs["input_ids"],
-                token_type_ids=inputs.get("token_type_ids"),
-                attention_mask=inputs.get("attention_mask"),
-                pixel_mask=inputs.get("pixel_mask"),
+            g_traj = extractor(
+                pixel_values=g_in["pixel_values"],
+                input_ids=g_in["input_ids"],
+                token_type_ids=g_in.get("token_type_ids"),
+                attention_mask=g_in.get("attention_mask"),
+                pixel_mask=g_in.get("pixel_mask"),
             )
-        u_out = universal_amc(traj)
-        scale_t = torch.tensor([orig_w, orig_h, orig_w, orig_h], device=traj.layer_boxes.device, dtype=torch.float32)
+        scale_t = torch.tensor([orig_w, orig_h, orig_w, orig_h], device=g_traj.layer_boxes.device, dtype=torch.float32)
 
-        # ---------------- LEFT PANEL: Paper Baseline (Single-Frame Layer-6) ----------------
-        raw_boxes_px = box_cxcywh_to_xyxy(traj.layer_boxes[0, -1].float()).clamp(0.0, 1.0) * scale_t
+        # ---------------- LEFT PANEL: Original Paper Model (Frozen MM-G-T(c3) Single-Frame) ----------------
+        raw_boxes_px = box_cxcywh_to_xyxy(g_traj.layer_boxes[0, -1].float()).clamp(0.0, 1.0) * scale_t
         raw_probs = extractor.aggregate_phrase_scores(
-            traj.layer_logits[0, -1].float(), inputs["input_ids"], tokenizer=tokenizer, text_labels=prompts
-        )  # (900, C)
+            g_traj.layer_logits[0, -1].float(), g_in["input_ids"], tokenizer=tokenizer, text_labels=prompts
+        )
         raw_max, raw_cls = raw_probs.max(dim=-1)
         raw_keep = torch.where(raw_max >= args.baseline_threshold)[0]
         if raw_keep.numel() > 1:
@@ -693,95 +680,49 @@ def process_single_video(
         base_labels = [prompts[int(c)] for c in raw_cls[raw_keep].cpu().tolist()]
         base_flips, base_rate = baseline_monitor.step(base_boxes_np, base_labels)
 
-        # ---------------- RIGHT PANEL: Universal Markov-Grounding-DINO ----------------
-        u_boxes_px = box_cxcywh_to_xyxy(u_out.final_boxes[0].float()).clamp(0.0, 1.0) * scale_t
-        u_probs = extractor.aggregate_phrase_scores(
-            u_out.final_logits[0].float(), inputs["input_ids"], tokenizer=tokenizer, text_labels=prompts
-        )  # (900, C)
-        q_gate_vals = u_out.objectness_Q[0].float()
-        w_vote_vals = u_out.evidence_weight_W[0].float()
+        # ---------------- RIGHT PANEL: Route 1 Zero-Shot Markov Active WBF + Continuous Log-Odds Tracker ----------------
+        wbf_res = active_detector.detect(
+            image=pil_img,
+            text_labels=prompts,
+            global_traj=g_traj,
+            global_input_ids=g_in["input_ids"],
+            max_per_image=80,
+        )
+        total_views += wbf_res.num_views_run
 
-        # Card 1 (Q_i): Scale-unbiased objectness gating — rejects background clutter without penalizing distant 12px targets!
-        u_cal_probs = universal_amc.calibrate_image_scores(u_probs, q_gate_vals)
-        u_max, _ = u_cal_probs.max(dim=-1)
-        u_keep = torch.where(u_max >= args.score_threshold)[0]
-        if u_keep.numel() > 1:
-            u_keep = u_keep[nms(u_boxes_px[u_keep], u_max[u_keep], 0.50)]
-
-        det_boxes_np = u_boxes_px[u_keep].cpu().numpy()
-        det_probs_np = u_cal_probs[u_keep].cpu().numpy()
-        det_q_np = q_gate_vals[u_keep].cpu().numpy()
-        det_w_np = w_vote_vals[u_keep].cpu().numpy()
-        det_embs_np = (
-            traj.layer_hidden_states[0, -1, u_keep].float().cpu().numpy()
-            if traj.layer_hidden_states is not None
-            else None
+        wbf_boxes_px = wbf_res.boxes_xyxy_norm * np.array([orig_w, orig_h, orig_w, orig_h], dtype=np.float32)
+        det_boxes, det_probs, det_q, det_w = merge_wbf_cross_class_objects(
+            boxes_px=wbf_boxes_px,
+            scores=wbf_res.scores,
+            class_ids=wbf_res.class_ids,
+            w_arr=wbf_res.evidence_weights_W,
+            num_classes=len(prompts),
+            min_score=args.wbf_threshold,
+            merge_iou=0.52,
         )
 
-        # Card 2 (W_i): Continuous-time Delta-t Log-Odds update + Frozen 256-D Visual Cosine Re-ID
+        # Retrieve nearest frozen Layer-6 visual embeddings for top global queries (fast Re-ID matching)
+        top_g = torch.where(raw_max >= 0.12)[0]
+        g_boxes_sub = raw_boxes_px[top_g].cpu().numpy() if top_g.numel() > 0 else np.zeros((0, 4), dtype=np.float32)
+        g_embs_sub = (
+            g_traj.layer_hidden_states[0, -1, top_g].float().cpu().numpy()
+            if (g_traj.layer_hidden_states is not None and top_g.numel() > 0)
+            else None
+        )
+        det_embs = match_embeddings_for_fused_boxes(det_boxes, g_boxes_sub, g_embs_sub)
+
         tracks = tracker.step(
-            boxes_xyxy=det_boxes_np,
-            class_probs=det_probs_np,
-            objectness_Q=det_q_np,
-            evidence_W=det_w_np,
-            query_embeddings=det_embs_np,
+            boxes_xyxy=det_boxes,
+            class_probs=det_probs,
+            objectness_Q=det_q,
+            evidence_W=det_w,
+            query_embeddings=det_embs,
             dt_sec=dt_sec,
         )
 
-        # Universal Lifetime-Bounded POMDP Active Zoom-in (<= 1 zoom per uncertain small track lifetime)
-        zoom_targets = tracker.select_pomdp_zoom_candidates(
-            image_area=img_area,
-            small_area_ratio=0.014,
-            uncertainty_conf_ceiling=0.78,
-            max_zooms_this_frame=args.max_zooms_per_frame,
-        )
-        for z_tr in zoom_targets:
-            crop_xyxy = router.compute_zoom_crop_box(z_tr.box_xyxy, orig_w, orig_h)
-            cw = crop_xyxy[2] - crop_xyxy[0]
-            ch = crop_xyxy[3] - crop_xyxy[1]
-            if cw < 24 or ch < 24:
-                continue
-            roi_pil = pil_img.crop(crop_xyxy)
-            z_in = extractor.prepare_inputs(roi_pil, prompts, device=args.device)
-            with torch.amp.autocast("cuda", enabled=use_fp16):
-                z_traj = extractor(
-                    pixel_values=z_in["pixel_values"],
-                    input_ids=z_in["input_ids"],
-                    token_type_ids=z_in.get("token_type_ids"),
-                    attention_mask=z_in.get("attention_mask"),
-                    pixel_mask=z_in.get("pixel_mask"),
-                )
-            z_u = universal_amc(z_traj)
-            z_boxes_norm = box_cxcywh_to_xyxy(z_u.final_boxes[0].float()).clamp(0.0, 1.0)
-            z_probs = universal_amc.calibrate_image_scores(
-                extractor.aggregate_phrase_scores(
-                    z_u.final_logits[0].float(), z_in["input_ids"], tokenizer=tokenizer, text_labels=prompts
-                ),
-                z_u.objectness_Q[0].float(),
-            )
-            z_max, _ = z_probs.max(dim=-1)
-
-            exp_cx = (0.5 * (z_tr.box_xyxy[0] + z_tr.box_xyxy[2]) - crop_xyxy[0]) / float(cw)
-            exp_cy = (0.5 * (z_tr.box_xyxy[1] + z_tr.box_xyxy[3]) - crop_xyxy[1]) / float(ch)
-            q_cx = 0.5 * (z_boxes_norm[:, 0] + z_boxes_norm[:, 2])
-            q_cy = 0.5 * (z_boxes_norm[:, 1] + z_boxes_norm[:, 3])
-            near_center = ((q_cx - exp_cx) ** 2 + (q_cy - exp_cy) ** 2) < (0.28 ** 2)
-            valid_q = torch.where(near_center & (z_max >= args.score_threshold))[0]
-            if valid_q.numel() > 0:
-                best_q = int(valid_q[torch.argmax(z_max[valid_q])].item())
-                tracker.incorporate_zoom_observation(
-                    z_tr.track_id,
-                    zoom_class_probs=z_probs[best_q].cpu().numpy(),
-                    zoom_W=float(max(z_u.evidence_weight_W[0, best_q].item(), 0.80)),
-                )
-                total_zooms += 1
-            else:
-                # Mark zoom attempted even if low-contrast so we never re-zoom the same track repeatedly
-                z_tr.zoom_attempts += 1
-
-        # Display confirmed tracks (seen >= 2 frames) OR decisive first-frame detections (confidence >= 0.72)
+        # Show established tracks (seen >= 2 frames) OR confident first-frame consensus detections
         visible_tracks = [
-            tr for tr in tracks if tr.seen_frames >= 2 or (tr.missed_frames == 0 and tr.confidence >= 0.72)
+            tr for tr in tracks if tr.seen_frames >= 2 or (tr.missed_frames == 0 and tr.last_Q >= 0.28)
         ]
 
         for tr in visible_tracks:
@@ -807,7 +748,7 @@ def process_single_video(
                 "committed_flips": ours_flips,
                 "committed_rate": ours_rate,
                 "occluded_holds": total_occluded_holds,
-                "total_zooms": total_zooms,
+                "avg_views": total_views / float(processed + 1),
             },
             prompts_used=prompts,
         )
@@ -815,9 +756,8 @@ def process_single_video(
 
         snap_interest = (
             len(visible_tracks)
-            + 1.5 * sum(1 for tr in visible_tracks if tr.is_occluded_coasting)
-            + 1.5 * sum(1 for tr in visible_tracks if tr.zoom_refined_this_frame)
-            + (2.0 if processed >= max(3, est_frames // 4) else 0.0)
+            + 2.0 * sum(1 for tr in visible_tracks if tr.is_occluded_coasting)
+            + (2.0 if processed >= max(3, est_frames // 3) else 0.0)
         )
         if snap_interest > best_snap_score:
             best_snap_score = snap_interest
@@ -844,33 +784,30 @@ def process_single_video(
         "prompts": prompts,
         "frames_rendered": processed,
         "output_fps": round(out_fps, 2),
+        "avg_views_per_frame": round(total_views / max(processed, 1), 2),
         "paper_baseline_flips": base_flips,
         "paper_baseline_flicker_rate": round(base_rate, 4),
         "ours_label_flips": ours_flips,
         "ours_label_flicker_rate": round(ours_rate, 4),
         "occluded_hold_steps": total_occluded_holds,
-        "bounded_pomdp_zooms": total_zooms,
     }
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Universal Open-Vocabulary Side-by-Side Video Comparison.")
-    parser.add_argument("--config", type=str, default="configs/default.yaml")
+    parser = argparse.ArgumentParser(description="Route 1 Zero-Training Universal Open-Vocab Video Comparison.")
     parser.add_argument("--videos-dir", type=str, default=None)
     parser.add_argument(
         "--prompts",
         type=str,
         default="helmet,head",
-        help="Comma-separated arbitrary open-vocabulary prompts to detect and track.",
+        help="Comma-separated arbitrary open-vocabulary prompts.",
     )
     parser.add_argument("--backbone", type=str, default="mm_gdino_c3", choices=list(BACKBONE_REGISTRY.keys()))
-    parser.add_argument("--data-root", type=str, default="/content/data")
-    parser.add_argument("--universal-ckpt-dir", type=str, default="outputs/universal_ovd")
     parser.add_argument("--target-fps", type=float, default=8.0)
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--baseline-threshold", type=float, default=0.24)
-    parser.add_argument("--score-threshold", type=float, default=0.21)
-    parser.add_argument("--max-zooms-per-frame", type=int, default=2)
+    parser.add_argument("--wbf-threshold", type=float, default=0.20)
+    parser.add_argument("--max-macro-rois", type=int, default=2)
     parser.add_argument("--output-dir", type=str, default="outputs/comparison_videos")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     return parser.parse_args()
@@ -879,8 +816,6 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     t0 = time.perf_counter()
     args = parse_args()
-    _ = load_yaml_config(args.config)
-    set_seed(2026)
 
     prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
     if not prompts:
@@ -892,7 +827,7 @@ def main() -> None:
             "未找到 .mp4 视频文件！请在 Colab 左侧文件栏或上传按钮中上传 .mp4 视频。"
         )
 
-    print(f"[Universal Video Eval] Open-Vocabulary Prompts ({len(prompts)}): {prompts}", flush=True)
+    print(f"[Route 1 Zero-Shot Video] 0 Trained Params | Open-Vocab Prompts: {prompts}", flush=True)
     for vp in videos:
         print(f"  - {vp}", flush=True)
 
@@ -907,12 +842,13 @@ def main() -> None:
         freeze=True,
         device=args.device,
     )
-    universal_amc = load_or_bootstrap_coco_universal_amc(
-        backbone_tag=args.backbone,
+    active_detector = MarkovActiveWBFDetector(
         extractor=extractor,
         device=args.device,
-        data_root=Path(args.data_root),
-        ckpt_dir=Path(args.universal_ckpt_dir),
+        enable_hflip=True,
+        max_macro_rois=args.max_macro_rois,
+        roi_frac=0.54,
+        min_cluster_energy=0.65,
     )
 
     summary: dict[str, Any] = {}
@@ -921,24 +857,24 @@ def main() -> None:
             vpath=vp,
             prompts=prompts,
             extractor=extractor,
-            universal_amc=universal_amc,
+            active_detector=active_detector,
             args=args,
             out_dir=out_dir,
         )
 
-    summary_path = out_dir / "universal_video_comparison_summary.json"
+    summary_path = out_dir / "route1_video_comparison_summary.json"
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
     elapsed = time.perf_counter() - t0
-    print(f"\n================ 通用开放词汇双栏对比视频生成完成 (总耗时 {elapsed:.1f}s) ================", flush=True)
+    print(f"\n================ 路线 1 零训练双栏对比视频生成完成 (总耗时 {elapsed:.1f}s) ================", flush=True)
     for vname, m in summary.items():
         print(
             f"  {vname} (Prompts: {m['prompts']}):\n"
-            f"    -> 输出视频: {m['output_video']} ({m['frames_rendered']} 帧 @ {m['output_fps']} fps)\n"
+            f"    -> 输出视频: {m['output_video']} ({m['frames_rendered']} 帧 @ {m['output_fps']} fps, 平均 {m['avg_views_per_frame']} 视角)\n"
             f"    -> 原论文模型闪烁/丢框翻转: {m['paper_baseline_flips']} 次 ({100.0*m['paper_baseline_flicker_rate']:.2f}%)\n"
-            f"    -> 通用升级模型标签翻转:   {m['ours_label_flips']} 次 ({100.0*m['ours_label_flicker_rate']:.2f}%) | "
-            f"遮挡平滑保持: {m['occluded_hold_steps']} 帧步 | 有界 POMDP 放大: {m['bounded_pomdp_zooms']} 次",
+            f"    -> 路线 1 升级模型标签翻转: {m['ours_label_flips']} 次 ({100.0*m['ours_label_flicker_rate']:.2f}%) | "
+            f"遮挡平滑保持: {m['occluded_hold_steps']} 帧步",
             flush=True,
         )
     print("===================================================================================", flush=True)
