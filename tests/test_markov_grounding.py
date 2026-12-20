@@ -223,11 +223,19 @@ def test_real_mm_grounding_dino_6layer_extractor_integration() -> None:
     assert traj.layer_boxes.shape == (1, 6, 16, 4)
     assert traj.layer_hidden_states.shape == (1, 6, 16, 32)
 
-    # Feed real 6-layer trajectory into Route 3 AMCDecoder
+    # Feed real 6-layer trajectory (with -inf padded token columns!) into both AMCDecoder and UniversalAMCDecoder
     amc = AMCDecoder(d_model=32, hidden_dim=32, enable_transient_refiner=True, refiner_hidden_dim=32)
     amc_out = amc(traj)
     assert amc_out.final_boxes.shape == (1, 16, 4)
     assert amc_out.observability.shape == (1, 16)
+
+    from src.markov_decoder.universal_amc import UniversalAMCDecoder
+    u_amc = UniversalAMCDecoder(hidden_dim=32)
+    u_out = u_amc(traj)
+    assert torch.isfinite(u_out.final_logits).all(), "UniversalAMCDecoder produced NaN/Inf on real -inf padded logits!"
+    assert torch.isfinite(u_out.final_boxes).all()
+    assert torch.isfinite(u_out.objectness_Q).all()
+    assert torch.isfinite(u_out.evidence_weight_W).all()
 
 
 def test_openvision_construction_ppe_dataset_loader() -> None:

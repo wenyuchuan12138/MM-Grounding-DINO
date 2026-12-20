@@ -114,7 +114,7 @@ def paired_nwd_cxcywh(
         + boxes2[..., 2].clamp(min=0.0) ** 2
         + boxes2[..., 3].clamp(min=0.0) ** 2
     ) + (sigma_grid * sigma_grid)
-    dist = torch.sqrt(w2_sq + eps) / torch.sqrt(scale_sq + eps)
+    dist = torch.sqrt(w2_sq + 1e-12) / torch.sqrt(scale_sq + eps)
     return torch.exp(-dist).clamp(min=1e-6, max=1.0)
 
 

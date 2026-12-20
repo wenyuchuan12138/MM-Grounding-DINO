@@ -254,8 +254,18 @@ class UniversalAMCDecoder(nn.Module):
     def forward(self, trajectory: DecoderTrajectory) -> UniversalAMCOutput:
         device_type = trajectory.layer_boxes.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
+            # Sanitize -inf padded tokens emitted by MMGroundingDinoContrastiveEmbedding
+            # so (-inf * 0.0) and (-inf - -inf) can never produce NaN in FP32 dynamics/logits.
+            safe_logits = torch.nan_to_num(
+                trajectory.layer_logits.float(), nan=-20.0, posinf=20.0, neginf=-20.0
+            ).clamp(-20.0, 20.0)
+            if trajectory.text_token_mask is not None:
+                safe_logits = safe_logits.masked_fill(
+                    ~trajectory.text_token_mask[:, None, None, :].bool(), -20.0
+                )
+
             traj_fp32 = DecoderTrajectory(
-                layer_logits=trajectory.layer_logits.float(),
+                layer_logits=safe_logits,
                 layer_boxes=trajectory.layer_boxes.float(),
                 layer_hidden_states=(
                     trajectory.layer_hidden_states.float()
