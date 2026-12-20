@@ -94,6 +94,9 @@ class TrackBeliefState:
     state_label: str = "Unobservable"     # "Present" | "Absent" | "Unobservable"
     age_since_seen: int = 0
     total_frames: int = 0
+    seen_frames: int = 1
+    velocity_xy: tuple[float, float] = (0.0, 0.0)
+    zoom_refined: bool = False
     history: list[dict[str, float | str]] = field(default_factory=list)
 
 
@@ -225,6 +228,16 @@ class MultiTrackHMMManager:
                         float(observabilities[c]),
                         apply_transition=True,
                     )
+                    old_cx = 0.5 * float(track.box_xyxy[0] + track.box_xyxy[2])
+                    old_cy = 0.5 * float(track.box_xyxy[1] + track.box_xyxy[3])
+                    new_cx = 0.5 * float(boxes_xyxy[c][0] + boxes_xyxy[c][2])
+                    new_cy = 0.5 * float(boxes_xyxy[c][1] + boxes_xyxy[c][3])
+                    dt = max(1, track.age_since_seen + 1)
+                    inst_vx = (new_cx - old_cx) / float(dt)
+                    inst_vy = (new_cy - old_cy) / float(dt)
+                    prev_vx, prev_vy = track.velocity_xy
+                    track.velocity_xy = (0.5 * prev_vx + 0.5 * inst_vx, 0.5 * prev_vy + 0.5 * inst_vy)
+
                     track.box_xyxy = boxes_xyxy[c].copy()
                     track.belief_present = post_1
                     track.last_observation = float(obs_probs[c])
@@ -233,6 +246,8 @@ class MultiTrackHMMManager:
                     track.state_label = label
                     track.age_since_seen = 0
                     track.total_frames += 1
+                    track.seen_frames += 1
+                    track.zoom_refined = False
                     track.history.append({
                         "obs": float(obs_probs[c]),
                         "vis": float(observabilities[c]),
@@ -241,22 +256,28 @@ class MultiTrackHMMManager:
                         "label": label,
                     })
 
-        # Unmatched existing tracks: advance via predict_only (pure occlusion decay toward prior)
+        # Unmatched existing tracks: advance via predict_only + damped constant-velocity coasting
         stale_ids: list[int] = []
         for tid in active_ids:
             if tid in matched_tracks:
                 continue
             track = self.tracks[tid]
             track.age_since_seen += 1
-            if track.age_since_seen > self.max_track_age:
+            # Drop unconfirmed 1-frame blips faster so transient noise never lingers
+            effective_max_age = 1 if track.seen_frames < 2 else self.max_track_age
+            if track.age_since_seen > effective_max_age:
                 stale_ids.append(tid)
                 continue
+            vx, vy = track.velocity_xy
+            track.box_xyxy = track.box_xyxy + np.array([vx, vy, vx, vy], dtype=np.float32)
+            track.velocity_xy = (0.75 * vx, 0.75 * vy)
             post_1, ent, label = self.hmm.predict_only(track.belief_present)
             track.belief_present = post_1
             track.last_observability = 0.0
             track.entropy = ent
             track.state_label = label
             track.total_frames += 1
+            track.zoom_refined = False
             track.history.append({
                 "obs": float("nan"),
                 "vis": 0.0,
@@ -290,6 +311,7 @@ class MultiTrackHMMManager:
                 state_label=label,
                 age_since_seen=0,
                 total_frames=1,
+                seen_frames=1,
                 history=[{
                     "obs": float(obs_probs[c]),
                     "vis": float(observabilities[c]),
@@ -300,7 +322,29 @@ class MultiTrackHMMManager:
             )
             self.tracks[tid] = track
 
+        # Deduplicate overlapping tracks (e.g. if a coasting occluded track overlaps a newly re-detected track)
+        self._deduplicate_overlapping_tracks()
         return list(self.tracks.values())
+
+    def _deduplicate_overlapping_tracks(self, overlap_iou: float = 0.45) -> None:
+        """Merge duplicate tracks overlapping on the same physical head, keeping the more established track."""
+        tids = sorted(
+            self.tracks.keys(),
+            key=lambda k: (self.tracks[k].age_since_seen == 0, self.tracks[k].seen_frames, -k),
+            reverse=True,
+        )
+        removed: set[int] = set()
+        for i, tid_keep in enumerate(tids):
+            if tid_keep in removed:
+                continue
+            box_keep = self.tracks[tid_keep].box_xyxy
+            for tid_other in tids[i + 1 :]:
+                if tid_other in removed:
+                    continue
+                if _box_iou_xyxy_np(box_keep, self.tracks[tid_other].box_xyxy) >= overlap_iou:
+                    removed.add(tid_other)
+        for tid in removed:
+            del self.tracks[tid]
 
     def incorporate_secondary_observation(
         self,
