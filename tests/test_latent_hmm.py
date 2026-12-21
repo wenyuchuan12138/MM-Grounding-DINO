@@ -149,3 +149,63 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
     assert len(rois) == 1
     rx1, ry1, rx2, ry2 = rois[0]
     assert rx1 <= 0.20 <= rx2 and ry1 <= 0.25 <= ry2
+
+
+def test_ctmc_video_hmm_matrix_exp_occlusion_and_2d_grid() -> None:
+    import numpy as np
+    from scripts.render_neural_hmm_videos import compose_hmm_frame, render_baseline_pure_panel, render_ctmc_hmm_panel
+    from src.hmm_decoder import CTMCHMMVideoTracker, select_hmm_s1_macro_rois
+
+    tracker = CTMCHMMVideoTracker(class_names=["helmet", "head"])
+    # 1. Exact CTMC matrix exponential A(dt) must be row-stochastic and match identity at dt=0
+    A0 = tracker.transition_matrix(0.0)
+    Adt = tracker.transition_matrix(0.125)
+    assert np.allclose(A0, np.eye(3), atol=1e-6)
+    assert np.allclose(Adt.sum(axis=-1), np.ones(3), atol=1e-6)
+    assert (Adt >= 0.0).all()
+
+    # 2. Establish verbatim 'head' entity (never renamed) over 3 frames
+    bx = np.array([[220.0, 140.0, 270.0, 200.0]], dtype=np.float32)
+    emb = np.zeros((256,), dtype=np.float32)
+    emb[2] = 1.0
+    for _ in range(3):
+        tracker.step(
+            bx,
+            np.array([[0.03, 0.55]], dtype=np.float32),
+            np.array([0.55], dtype=np.float32),
+            np.array([0.90], dtype=np.float32),
+            emb[None, :],
+            dt_sec=0.125,
+        )
+    vis = tracker.visible_entities()
+    assert len(vis) == 1 and vis[0].category_label == "head"
+    assert vis[0].visible_prob > vis[0].occluded_prob
+
+    # 3. Temporary non-detection shifts belief into s1 (occluded) and projects onto the shared 2D-HMM grid
+    empty = (np.zeros((0, 4), np.float32), np.zeros((0, 2), np.float32), np.zeros((0,), np.float32), np.zeros((0,), np.float32))
+    tracker.step(*empty, dt_sec=0.125)
+    ent = next(iter(tracker.entities.values()))
+    assert ent.occluded_prob > 0.22
+    tgrid = tracker.get_occluded_s1_grid((720, 1280), dt_sec=0.125)
+    assert tgrid.shape == (6, 8) and float(tgrid.sum()) > 0.0
+
+    # Shared s1 grid triggers Macro-ROI even when depth s1 is zero
+    z_boxes = torch.full((6, 4, 4), 0.5)
+    z_boxes[:, :, 2:] = 0.04
+    z_post = torch.zeros(6, 4, 3)
+    z_post[:, :, 0] = 1.0
+    assert select_hmm_s1_macro_rois(z_boxes, z_post, max_rois=1) == []
+    rois_2d = select_hmm_s1_macro_rois(z_boxes, z_post, max_rois=1, extra_s1_grid=2.0 * tgrid)
+    assert len(rois_2d) == 1
+
+    # 4. Sustained absence naturally raises P(s0) above prune threshold and removes entity
+    for _ in range(15):
+        tracker.step(*empty, dt_sec=0.125)
+    assert len(tracker.entities) == 0
+
+    # 5. Frame composer sanity check
+    frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    lp = render_baseline_pure_panel(frame, bx, ["head"], np.array([0.45], np.float32), ["helmet", "head"])
+    rp = render_ctmc_hmm_panel(frame, vis, macro_rois=rois_2d)
+    comp = compose_hmm_frame(lp, rp, "demo.mp4", 1.2, {"boxes": 1, "flips": 0, "rate": 0.0}, {"entities": 1, "flips": 0, "rate": 0.0, "avg_views": 3.5}, ["helmet", "head"])
+    assert comp.shape == (648, 1920, 3)

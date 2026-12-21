@@ -34,8 +34,14 @@ def select_hmm_s1_macro_rois(
     max_rois: int = 2,
     roi_frac: float = 0.54,
     min_cluster_energy: float = 0.45,
+    extra_s1_grid: np.ndarray | None = None,
 ) -> list[tuple[float, float, float, float]]:
-    """Select up to K context-preserving Macro-ROIs maximizing Neural-HMM s1 (transient) belief."""
+    """Select up to K context-preserving Macro-ROIs maximizing 2D-HMM s1 (transient/occluded) belief.
+
+    When ``extra_s1_grid`` (shape ``(6, 8)``) is provided from the CTMC temporal HMM, it is
+    added directly to the depth-HMM ``s1`` grid so depth and time share one unified field.
+    When ``extra_s1_grid`` is ``None``, behavior is bit-for-bit identical to Step 2 static benchmarks.
+    """
     if max_rois <= 0 or state_posteriors.shape[0] == 0:
         return []
 
@@ -47,7 +53,8 @@ def select_hmm_s1_macro_rois(
     eligible = (area >= 1e-5) & (area <= 0.08) & (s1_belief >= 0.15)
     u_score = torch.where(eligible, s1_belief, torch.zeros_like(s1_belief))
 
-    if float(u_score.sum().item()) < min_cluster_energy:
+    extra_sum = float(np.asarray(extra_s1_grid, dtype=np.float32).sum()) if extra_s1_grid is not None else 0.0
+    if float(u_score.sum().item()) + extra_sum < min_cluster_energy:
         return []
 
     gx_bins, gy_bins = 8, 6
@@ -62,6 +69,11 @@ def select_hmm_s1_macro_rois(
         gx = min(gx_bins - 1, max(0, int(cx_np[q_i] * gx_bins)))
         gy = min(gy_bins - 1, max(0, int(cy_np[q_i] * gy_bins)))
         grid[gy, gx] += float(u_np[q_i])
+
+    if extra_s1_grid is not None:
+        eg = np.asarray(extra_s1_grid, dtype=np.float32)
+        if eg.shape == grid.shape:
+            grid = grid + eg
 
     padded = np.pad(grid, 1, mode="edge")
     smooth = np.zeros_like(grid)
@@ -204,6 +216,8 @@ class NeuralHMMPOMDPDetector:
         global_input_ids: torch.Tensor | None = None,
         global_hmm_posteriors: torch.Tensor | None = None,  # (L, Q, 3) optional precomputed
         max_per_image: int = 100,
+        temporal_s1_grid: np.ndarray | None = None,
+        temporal_lambda: float = 1.4,
     ) -> ActiveWBFResult:
         use_fp16 = self.device.startswith("cuda")
         tokenizer = getattr(self.extractor.processor, "tokenizer", None)
@@ -231,13 +245,19 @@ class NeuralHMMPOMDPDetector:
             global_traj.layer_logits[0, -1].float(), global_input_ids, tokenizer=tokenizer, text_labels=text_labels
         )
 
-        # 1. Neural-HMM s1 (transient/ambiguous) belief selects POMDP Macro-ROIs
+        # 1. 2D-HMM s1 (depth transient + CTMC temporal occluded) belief selects POMDP Macro-ROIs
+        extra_s1 = (
+            float(temporal_lambda) * np.asarray(temporal_s1_grid, dtype=np.float32)
+            if temporal_s1_grid is not None
+            else None
+        )
         macro_rois = select_hmm_s1_macro_rois(
             layer_boxes=global_traj.layer_boxes[0],
             state_posteriors=g_post,
             max_rois=self.max_macro_rois,
             roi_frac=self.roi_frac,
             min_cluster_energy=self.min_cluster_energy,
+            extra_s1_grid=extra_s1,
         )
 
         w_px, h_px = image.size
