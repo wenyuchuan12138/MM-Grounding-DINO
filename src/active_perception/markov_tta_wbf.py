@@ -143,6 +143,41 @@ def select_markov_macro_rois(
     return rois
 
 
+def merge_priority_and_spatial_rois(
+    priority_rois: Sequence[tuple[float, float, float, float]],
+    spatial_rois: Sequence[tuple[float, float, float, float]],
+    max_rois: int = 2,
+    min_size: float = 0.12,
+    iou_thr: float = 0.35,
+) -> list[tuple[float, float, float, float]]:
+    """Combine track-guided priority ROIs with spatial uncertainty ROIs within a fixed budget."""
+    if max_rois <= 0:
+        return []
+    out: list[tuple[float, float, float, float]] = []
+
+    for rx1, ry1, rx2, ry2 in priority_rois:
+        if len(out) >= max_rois:
+            break
+        cx1 = float(min(max(rx1, 0.0), 1.0))
+        cy1 = float(min(max(ry1, 0.0), 1.0))
+        cx2 = float(min(max(rx2, 0.0), 1.0))
+        cy2 = float(min(max(ry2, 0.0), 1.0))
+        if (cx2 - cx1) < min_size or (cy2 - cy1) < min_size:
+            continue
+        cand = np.array([cx1, cy1, cx2, cy2], dtype=np.float32)
+        if all(_iou_xyxy_np(cand, np.array(prev, dtype=np.float32)) < iou_thr for prev in out):
+            out.append((cx1, cy1, cx2, cy2))
+
+    for rx1, ry1, rx2, ry2 in spatial_rois:
+        if len(out) >= max_rois:
+            break
+        cand = np.array([rx1, ry1, rx2, ry2], dtype=np.float32)
+        if all(_iou_xyxy_np(cand, np.array(prev, dtype=np.float32)) < 0.30 for prev in out):
+            out.append((float(rx1), float(ry1), float(rx2), float(ry2)))
+
+    return out
+
+
 def cross_view_bayesian_wbf(
     per_class_view_dets: dict[int, list[ViewDetection]],
     view_regions: list[tuple[float, float, float, float]],
@@ -372,11 +407,17 @@ class MarkovActiveWBFDetector:
         global_traj: DecoderTrajectory | None = None,
         global_input_ids: torch.Tensor | None = None,
         max_per_image: int = 100,
+        priority_rois: Sequence[tuple[float, float, float, float]] | None = None,
     ) -> ActiveWBFResult:
         """Run zero-training Markov Active Perception + Cross-View WBF on one image.
 
         If ``global_traj`` and ``global_input_ids`` were already computed (e.g. during
         side-by-side baseline evaluation), reuses them directly so Global is never run twice!
+
+        When ``priority_rois`` is provided (e.g. from video tracker feedback), those
+        regions are prioritized ahead of spatial uncertainty ROIs within the same
+        ``max_macro_rois`` budget. Static image callers leave ``priority_rois=None``
+        for bit-for-bit identical behavior.
         """
         use_fp16 = self.device.startswith("cuda")
         tokenizer = getattr(self.extractor.processor, "tokenizer", None)
@@ -401,13 +442,27 @@ class MarkovActiveWBFDetector:
         )
 
         # 1. Markov 6-layer Epistemic Divergence Field selects up to K Context-Preserving Macro-ROIs
-        macro_rois = select_markov_macro_rois(
-            layer_boxes=global_traj.layer_boxes[0],
-            phrase_probs=g_probs,
-            max_rois=self.max_macro_rois,
-            roi_frac=self.roi_frac,
-            min_cluster_energy=self.min_cluster_energy,
-        )
+        if priority_rois:
+            spatial_rois = select_markov_macro_rois(
+                layer_boxes=global_traj.layer_boxes[0],
+                phrase_probs=g_probs,
+                max_rois=self.max_macro_rois,
+                roi_frac=self.roi_frac,
+                min_cluster_energy=self.min_cluster_energy,
+            )
+            macro_rois = merge_priority_and_spatial_rois(
+                priority_rois=priority_rois,
+                spatial_rois=spatial_rois,
+                max_rois=self.max_macro_rois,
+            )
+        else:
+            macro_rois = select_markov_macro_rois(
+                layer_boxes=global_traj.layer_boxes[0],
+                phrase_probs=g_probs,
+                max_rois=self.max_macro_rois,
+                roi_frac=self.roi_frac,
+                min_cluster_energy=self.min_cluster_energy,
+            )
 
         # 2. Collect auxiliary views (Horizontal Flip + Macro-ROIs) and run in ONE batched GPU forward pass
         w_px, h_px = image.size

@@ -622,3 +622,106 @@ def test_route1_markov_active_wbf_consensus_and_rois() -> None:
     # Consensus object (Q_WBF ~= 0.508, W ~= 0.89) must beat single-view hallucination (Q_WBF ~= 0.231, W ~= 0.31)
     assert scores[0] > 0.45 and scores[1] < 0.26
     assert w_arr[0] > 0.80 and w_arr[1] < 0.40
+
+
+def test_video_closed_loop_disambiguation_tiers() -> None:
+    """Verify Tier 1 low-conf Re-ID recovery, Tier 2 priority ROI merging, and Tier 3 hysteresis/border exit."""
+    from src.active_perception.markov_tta_wbf import merge_priority_and_spatial_rois
+    from src.markov_temporal.universal_tracker import UniversalOpenVocabTracker
+
+    # --- Tier 2: merge_priority_and_spatial_rois ---
+    p_rois = [(0.10, 0.10, 0.56, 0.56), (0.12, 0.12, 0.58, 0.58), (0.0, 0.0, 0.05, 0.05)]  # 2nd dup, 3rd too small
+    s_rois = [(0.50, 0.48, 0.98, 0.96), (0.05, 0.50, 0.55, 0.98)]
+    merged = merge_priority_and_spatial_rois(p_rois, s_rois, max_rois=2)
+    assert len(merged) == 2
+    assert merged[0] == (0.10, 0.10, 0.56, 0.56)
+    assert merged[1] == (0.50, 0.48, 0.98, 0.96)
+    assert merge_priority_and_spatial_rois([], s_rois, max_rois=2) == list(s_rois)
+
+    # --- Tier 1: Low-confidence Re-ID recovery & never spawning from low-conf ---
+    tracker = UniversalOpenVocabTracker(class_names=["person", "bicycle", "cone"], tau_mem_sec=2.5, max_coast_sec=1.0)
+    emb_person = np.zeros((256,), dtype=np.float32)
+    emb_person[3] = 1.0
+    emb_other = np.zeros((256,), dtype=np.float32)
+    emb_other[9] = 1.0
+
+    # Establish track 1 over 2 high-conf frames
+    for i in range(2):
+        bx = np.array([[200.0 + i * 5.0, 180.0, 240.0 + i * 5.0, 260.0]], dtype=np.float32)
+        probs = np.array([[0.55, 0.04, 0.02]], dtype=np.float32)
+        tracker.step(bx, probs, np.array([0.85], dtype=np.float32), np.array([0.80], dtype=np.float32), emb_person[None, :], dt_sec=0.125)
+
+    # Frame 3: high-conf empty; low-conf has matching target + unrelated decoy (should recover track 1, NOT spawn decoy!)
+    low_bx = np.array([[210.0, 180.0, 250.0, 260.0], [500.0, 300.0, 560.0, 380.0]], dtype=np.float32)
+    low_probs = np.array([[0.15, 0.03, 0.02], [0.02, 0.16, 0.02]], dtype=np.float32)
+    low_embs = np.stack([emb_person, emb_other], axis=0)
+    trs = tracker.step(
+        np.zeros((0, 4), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        dt_sec=0.125,
+        low_boxes_xyxy=low_bx,
+        low_class_probs=low_probs,
+        low_objectness_Q=np.array([0.15, 0.16], dtype=np.float32),
+        low_evidence_W=np.array([0.50, 0.40], dtype=np.float32),
+        low_query_embeddings=low_embs,
+        frame_size_hw=(720, 1280),
+    )
+    assert len(trs) == 1, "Low-confidence detections must NEVER spawn new tracks"
+    assert trs[0].missed_frames == 0 and trs[0].is_low_conf_recovered
+    assert trs[0].category_label == "person"
+
+    # Frame 4: orthogonal embedding at the exact same location must NOT recover track 1
+    trs_rej = tracker.step(
+        np.zeros((0, 4), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        dt_sec=0.125,
+        low_boxes_xyxy=low_bx[:1],
+        low_class_probs=low_probs[:1],
+        low_objectness_Q=np.array([0.15], dtype=np.float32),
+        low_evidence_W=np.array([0.50], dtype=np.float32),
+        low_query_embeddings=emb_other[None, :],
+        frame_size_hw=(720, 1280),
+    )
+    assert len(trs_rej) == 1
+    assert trs_rej[0].missed_frames == 1
+    assert trs_rej[0].is_brief_bridge and not trs_rej[0].is_confirmed_occluded
+    assert not trs_rej[0].is_low_conf_recovered
+
+    # --- Tier 2: Priority relook ROI generation ---
+    relook = tracker.get_priority_relook_rois(frame_size_hw=(720, 1280), max_rois=2, dt_sec=0.125)
+    assert len(relook) == 1
+    rx1, ry1, rx2, ry2 = relook[0]
+    assert 0.0 <= rx1 < rx2 <= 1.0 and 0.0 <= ry1 < ry2 <= 1.0
+    assert rx1 <= (230.0 / 1280.0) <= rx2 and ry1 <= (220.0 / 720.0) <= ry2
+
+    # --- Tier 3: Brief bridge -> confirmed occlusion after 3 consecutive misses ---
+    # Give track 4 seen frames so allowed_miss > 3
+    tracker.tracks[trs_rej[0].track_id].seen_frames = 4
+    empty_args = (
+        np.zeros((0, 4), dtype=np.float32),
+        np.zeros((0, 3), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+    )
+    trs_m2 = tracker.step(*empty_args, dt_sec=0.125, frame_size_hw=(720, 1280))
+    assert trs_m2[0].missed_frames == 2 and trs_m2[0].is_brief_bridge and not trs_m2[0].is_confirmed_occluded
+    trs_m3 = tracker.step(*empty_args, dt_sec=0.125, frame_size_hw=(720, 1280))
+    assert trs_m3[0].missed_frames == 3 and not trs_m3[0].is_brief_bridge and trs_m3[0].is_confirmed_occluded
+
+    # --- Tier 3: Immediate border-exit cleanup ---
+    edge_tracker = UniversalOpenVocabTracker(class_names=["person"])
+    edge_bx = np.array([[0.0, 200.0, 20.0, 280.0]], dtype=np.float32)  # center x = 10 < 0.015 * 1280 = 19.2
+    edge_tracker.step(edge_bx, np.array([[0.6]], dtype=np.float32), np.array([0.8], dtype=np.float32), np.array([0.8], dtype=np.float32), dt_sec=0.125)
+    trs_edge = edge_tracker.step(
+        np.zeros((0, 4), dtype=np.float32),
+        np.zeros((0, 1), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        dt_sec=0.125,
+        frame_size_hw=(720, 1280),
+    )
+    assert len(trs_edge) == 0, "Track exiting image border must be dropped immediately"

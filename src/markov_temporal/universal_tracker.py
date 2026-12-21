@@ -91,6 +91,7 @@ class UniversalTrack:
     total_frames: int = 1
     zoom_attempts: int = 0
     zoom_refined_this_frame: bool = False
+    is_low_conf_recovered: bool = False
     label_history: list[str] = field(default_factory=list)
 
     @property
@@ -117,6 +118,16 @@ class UniversalTrack:
         """True strictly when an established object is temporarily blocked from direct observation."""
         return self.missed_frames >= 1 and self.seen_frames >= 2
 
+    @property
+    def is_brief_bridge(self) -> bool:
+        """True during a short 1-2 frame detection dip where we bridge smoothly without flashing yellow."""
+        return 1 <= self.missed_frames <= 2 and self.seen_frames >= 2
+
+    @property
+    def is_confirmed_occluded(self) -> bool:
+        """True once an established object has been missing for >= 3 consecutive frames."""
+        return self.missed_frames >= 3 and self.seen_frames >= 2
+
 
 class UniversalOpenVocabTracker:
     """Generalist multi-object open-vocabulary tracker using (Q_i, W_i) + Continuous Log-Odds + Visual Re-ID."""
@@ -132,6 +143,8 @@ class UniversalOpenVocabTracker:
         assoc_threshold: float = 0.36,
         sigma_px: float = 14.0,
         max_zooms_per_track: int = 1,
+        low_conf_assoc_threshold: float = 0.42,
+        low_conf_reid_min_cos: float = 0.68,
     ) -> None:
         if len(class_names) == 0:
             raise ValueError("class_names must contain at least one open-vocabulary prompt.")
@@ -145,6 +158,8 @@ class UniversalOpenVocabTracker:
         self.assoc_threshold = float(assoc_threshold)
         self.sigma_px = float(sigma_px)
         self.max_zooms_per_track = int(max_zooms_per_track)
+        self.low_conf_assoc_threshold = float(low_conf_assoc_threshold)
+        self.low_conf_reid_min_cos = float(low_conf_reid_min_cos)
 
         self._next_id = 1
         self.tracks: dict[int, UniversalTrack] = {}
@@ -191,6 +206,39 @@ class UniversalOpenVocabTracker:
             return 0.55 * nwd_sim + 0.45 * cos_sim
         return nwd_sim
 
+    def _low_conf_association_similarity(
+        self,
+        pred_box: np.ndarray,
+        track_emb: np.ndarray | None,
+        det_box: np.ndarray,
+        det_emb: np.ndarray | None,
+    ) -> float:
+        wa = max(1.0, float(pred_box[2] - pred_box[0]))
+        ha = max(1.0, float(pred_box[3] - pred_box[1]))
+        wb = max(1.0, float(det_box[2] - det_box[0]))
+        hb = max(1.0, float(det_box[3] - det_box[1]))
+
+        area_ratio = min(wa * ha, wb * hb) / max(wa * ha, wb * hb, 1e-6)
+        if area_ratio < 0.25:
+            return 0.0
+
+        cxa, cya = 0.5 * (pred_box[0] + pred_box[2]), 0.5 * (pred_box[1] + pred_box[3])
+        cxb, cyb = 0.5 * (det_box[0] + det_box[2]), 0.5 * (det_box[1] + det_box[3])
+        dist = math.hypot(float(cxa - cxb), float(cya - cyb))
+        max_reach = 2.0 * max(math.hypot(wa, ha), math.hypot(wb, hb), 28.0)
+        if dist > max_reach:
+            return 0.0
+
+        nwd_sim = box_nwd_xyxy_np(pred_box, det_box, sigma_px=self.sigma_px)
+        if track_emb is not None and det_emb is not None:
+            cos_sim = float(np.dot(track_emb, det_emb))
+            if cos_sim < self.low_conf_reid_min_cos:
+                return 0.0
+            return 0.50 * nwd_sim + 0.50 * cos_sim
+        if nwd_sim < 0.55:
+            return 0.0
+        return nwd_sim
+
     def step(
         self,
         boxes_xyxy: np.ndarray,                   # (N, 4)
@@ -199,8 +247,18 @@ class UniversalOpenVocabTracker:
         evidence_W: np.ndarray,                   # (N,) W_i in (0, 1)
         query_embeddings: np.ndarray | None = None,  # (N, D) frozen Layer-6 query embeddings
         dt_sec: float = 0.125,
+        low_boxes_xyxy: np.ndarray | None = None,
+        low_class_probs: np.ndarray | None = None,
+        low_objectness_Q: np.ndarray | None = None,
+        low_evidence_W: np.ndarray | None = None,
+        low_query_embeddings: np.ndarray | None = None,
+        frame_size_hw: tuple[int, int] | None = None,
     ) -> list[UniversalTrack]:
-        """Advance all open-vocabulary tracks by physical time ``dt_sec`` and fuse frame evidence."""
+        """Advance all open-vocabulary tracks by physical time ``dt_sec`` and fuse frame evidence.
+
+        Supports optional two-stage ByteTrack-style low-confidence Re-ID recovery
+        (never spawning new tracks from low-confidence candidates) and border-exit cleanup.
+        """
         dt = max(1e-3, float(dt_sec))
         decay = math.exp(-dt / max(self.tau_mem_sec, 0.1))
         max_missed_steps = max(2, int(round(self.max_coast_sec / dt)))
@@ -279,16 +337,94 @@ class UniversalOpenVocabTracker:
                     tr.seen_frames += 1
                     tr.total_frames += 1
                     tr.zoom_refined_this_frame = False
+                    tr.is_low_conf_recovered = False
                     tr.label_history.append(tr.category_label)
 
-        # Coast unmatched tracks through temporary occlusion
+        # Stage 2 (Tier 1): Low-confidence Re-ID recovery for unmatched existing tracks (never spawns new tracks)
+        unmatched_active_ids = [tid for tid in active_ids if tid not in matched_tracks]
+        if unmatched_active_ids and low_boxes_xyxy is not None and len(low_boxes_xyxy) > 0:
+            low_boxes = np.asarray(low_boxes_xyxy, dtype=np.float32).reshape(-1, 4)
+            n_low = low_boxes.shape[0]
+            low_probs = np.asarray(low_class_probs, dtype=np.float32).reshape(n_low, self.num_classes)
+            low_q = np.asarray(low_objectness_Q, dtype=np.float32).reshape(n_low)
+            low_w = np.asarray(low_evidence_W, dtype=np.float32).reshape(n_low)
+
+            low_norm_embs: list[np.ndarray | None] = [None] * n_low
+            if low_query_embeddings is not None and len(low_query_embeddings) == n_low:
+                lq_arr = np.asarray(low_query_embeddings, dtype=np.float32)
+                low_norm_embs = [_l2_normalize(lq_arr[i]) for i in range(n_low)]
+
+            low_sim_mat = np.zeros((len(unmatched_active_ids), n_low), dtype=np.float32)
+            for r, tid in enumerate(unmatched_active_ids):
+                tr = self.tracks[tid]
+                for c in range(n_low):
+                    low_sim_mat[r, c] = self._low_conf_association_similarity(
+                        pred_boxes[tid], tr.appearance_emb, low_boxes[c], low_norm_embs[c]
+                    )
+
+            row_ind, col_ind = linear_sum_assignment(-low_sim_mat)
+            for r, c in zip(row_ind, col_ind):
+                if low_sim_mat[r, c] >= self.low_conf_assoc_threshold:
+                    tid = unmatched_active_ids[r]
+                    matched_tracks.add(tid)
+                    tr = self.tracks[tid]
+
+                    elapsed_dt = dt * float(tr.missed_frames + 1)
+                    old_cx = 0.5 * float(tr.box_xyxy[0] + tr.box_xyxy[2])
+                    old_cy = 0.5 * float(tr.box_xyxy[1] + tr.box_xyxy[3])
+                    new_cx = 0.5 * float(low_boxes[c][0] + low_boxes[c][2])
+                    new_cy = 0.5 * float(low_boxes[c][1] + low_boxes[c][3])
+                    inst_vx = (new_cx - old_cx) / elapsed_dt
+                    inst_vy = (new_cy - old_cy) / elapsed_dt
+                    pvx, pvy = tr.velocity_xy
+                    tr.velocity_xy = (0.65 * pvx + 0.35 * inst_vx, 0.65 * pvy + 0.35 * inst_vy)
+                    tr.box_xyxy = (0.35 * pred_boxes[tid] + 0.65 * low_boxes[c]).astype(np.float32)
+
+                    if low_norm_embs[c] is not None:
+                        if tr.appearance_emb is None:
+                            tr.appearance_emb = low_norm_embs[c]
+                        else:
+                            tr.appearance_emb = _l2_normalize(0.85 * tr.appearance_emb + 0.15 * low_norm_embs[c])
+
+                    w_val = float(np.clip(0.55 * float(low_w[c]), 0.05, 0.45))
+                    llr_vec = self._compute_llr_vector(low_probs[c])
+                    step_decay = math.exp(-elapsed_dt / max(self.tau_mem_sec, 0.1))
+                    tr.log_odds = np.clip(
+                        step_decay * tr.log_odds + w_val * llr_vec,
+                        -self.max_abs_log_odds,
+                        self.max_abs_log_odds,
+                    )
+                    tr.cumulative_evidence = step_decay * tr.cumulative_evidence + w_val
+                    tr.last_Q = float(low_q[c])
+                    tr.last_W = w_val
+                    tr.missed_frames = 0
+                    tr.seen_frames += 1
+                    tr.total_frames += 1
+                    tr.zoom_refined_this_frame = False
+                    tr.is_low_conf_recovered = True
+                    tr.label_history.append(tr.category_label)
+
+        # Coast unmatched tracks through temporary occlusion (with border-exit & stale cleanup)
         stale_ids: list[int] = []
         for tid in active_ids:
             if tid in matched_tracks:
                 continue
             tr = self.tracks[tid]
+            if frame_size_hw is not None:
+                img_h, img_w = float(frame_size_hw[0]), float(frame_size_hw[1])
+                pb = pred_boxes[tid]
+                pcx = 0.5 * float(pb[0] + pb[2])
+                pcy = 0.5 * float(pb[1] + pb[3])
+                if pcx < 0.015 * img_w or pcx > 0.985 * img_w or pcy < 0.015 * img_h or pcy > 0.985 * img_h:
+                    stale_ids.append(tid)
+                    continue
             tr.missed_frames += 1
-            allowed_miss = 1 if tr.seen_frames < 2 else max_missed_steps
+            if tr.seen_frames < 2:
+                allowed_miss = 1
+            elif tr.seen_frames < 4:
+                allowed_miss = min(max_missed_steps, 3)
+            else:
+                allowed_miss = max_missed_steps
             if tr.missed_frames > allowed_miss:
                 stale_ids.append(tid)
                 continue
@@ -300,6 +436,7 @@ class UniversalOpenVocabTracker:
             tr.last_W = 0.0
             tr.total_frames += 1
             tr.zoom_refined_this_frame = False
+            tr.is_low_conf_recovered = False
 
         for tid in stale_ids:
             del self.tracks[tid]
@@ -374,6 +511,68 @@ class UniversalOpenVocabTracker:
                 cands.append((priority, tr))
         cands.sort(key=lambda pair: pair[0], reverse=True)
         return [tr for _, tr in cands[:max_zooms_this_frame]]
+
+    def get_priority_relook_rois(
+        self,
+        frame_size_hw: tuple[int, int],
+        max_rois: int = 2,
+        roi_frac: float = 0.46,
+        dt_sec: float = 0.125,
+    ) -> list[tuple[float, float, float, float]]:
+        """Generate normalized context-preserving Macro-ROIs targeting missing/uncertain tracks."""
+        if max_rois <= 0:
+            return []
+        img_h = max(1.0, float(frame_size_hw[0]))
+        img_w = max(1.0, float(frame_size_hw[1]))
+        dt = max(1e-3, float(dt_sec))
+
+        scored: list[tuple[float, UniversalTrack]] = []
+        for tr in self.tracks.values():
+            if tr.missed_frames in (1, 2) and tr.seen_frames >= 2:
+                priority = 2.0 - 0.3 * float(tr.missed_frames)
+                scored.append((priority, tr))
+            elif tr.missed_frames == 0 and tr.confidence < 0.70:
+                priority = 1.0 - float(tr.confidence)
+                scored.append((priority, tr))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        rois: list[tuple[float, float, float, float]] = []
+
+        for _, tr in scored:
+            if len(rois) >= max_rois:
+                break
+            vx, vy = tr.velocity_xy
+            bx = tr.box_xyxy
+            bw = max(1.0, float(bx[2] - bx[0]))
+            bh = max(1.0, float(bx[3] - bx[1]))
+            cx = (0.5 * float(bx[0] + bx[2]) + vx * dt) / img_w
+            cy = (0.5 * float(bx[1] + bx[3]) + vy * dt) / img_h
+
+            side = min(max(float(roi_frac), 3.2 * max(bw / img_w, bh / img_h)), 0.56)
+            half = 0.5 * side
+            rx1 = cx - half
+            ry1 = cy - half
+            rx2 = cx + half
+            ry2 = cy + half
+
+            if rx1 < 0.0:
+                rx2 = min(1.0, rx2 - rx1)
+                rx1 = 0.0
+            if rx2 > 1.0:
+                rx1 = max(0.0, rx1 - (rx2 - 1.0))
+                rx2 = 1.0
+            if ry1 < 0.0:
+                ry2 = min(1.0, ry2 - ry1)
+                ry1 = 0.0
+            if ry2 > 1.0:
+                ry1 = max(0.0, ry1 - (ry2 - 1.0))
+                ry2 = 1.0
+
+            cand = np.array([rx1, ry1, rx2, ry2], dtype=np.float32)
+            if all(box_iou_xyxy_np(cand, np.array(prev, dtype=np.float32)) < 0.35 for prev in rois):
+                rois.append((float(rx1), float(ry1), float(rx2), float(ry2)))
+
+        return rois
 
     def _deduplicate_tracks(self, overlap_iou: float = 0.48) -> None:
         """Eliminate duplicate overlapping tracks on the same physical instance."""

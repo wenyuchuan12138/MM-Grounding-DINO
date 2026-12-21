@@ -328,7 +328,7 @@ def render_right_universal_panel(
     sy = panel_h / float(orig_h)
     placed_pills: list[tuple[int, int, int, int]] = []
 
-    ordered = sorted(tracks, key=lambda t: (t.is_occluded_coasting, t.track_id))
+    ordered = sorted(tracks, key=lambda t: (t.is_confirmed_occluded, t.is_brief_bridge, t.track_id))
     for tr in ordered:
         x1 = int(max(0.0, min(float(orig_w - 1), float(tr.box_xyxy[0]))) * sx)
         y1 = int(max(0.0, min(float(orig_h - 1), float(tr.box_xyxy[1]))) * sy)
@@ -340,9 +340,9 @@ def render_right_universal_panel(
         disp_lbl = format_display_label(tr.category_label)
         conf_pct = int(round(100.0 * tr.confidence))
 
-        if tr.is_occluded_coasting:
+        if tr.is_confirmed_occluded:
             draw_dashed_rect(panel, (x1, y1), (x2, y2), COLOR_OCCLUDED, thickness=2, dash_len=6)
-            tag = f"#{tr.track_id} OCCLUDED ({disp_lbl} {conf_pct}%)"
+            tag = f"#{tr.track_id} HOLD ({disp_lbl} {conf_pct}%)"
             draw_label_pill(
                 panel,
                 tag,
@@ -354,6 +354,11 @@ def render_right_universal_panel(
                 placed_pills=placed_pills,
                 box_bottom_y=y2,
             )
+        elif tr.is_brief_bridge:
+            color = get_category_color_bgr(tr.category_label, tr.best_class_idx)
+            cv2.rectangle(panel, (x1, y1), (x2, y2), color, 1, lineType=cv2.LINE_AA)
+            tag = f"#{tr.track_id} {disp_lbl} {conf_pct}%"
+            draw_label_pill(panel, tag, x1, y1 - 2, color, font_scale=0.41, placed_pills=placed_pills, box_bottom_y=y2)
         else:
             color = get_category_color_bgr(tr.category_label, tr.best_class_idx)
             cv2.rectangle(panel, (x1, y1), (x2, y2), color, 2, lineType=cv2.LINE_AA)
@@ -633,6 +638,9 @@ def process_single_video(
     track_histories: dict[int, list[str]] = {}
     total_views = 0
     total_occluded_holds = 0
+    total_low_conf_recoveries = 0
+    total_relook_rois = 0
+    next_priority_rois: list[tuple[float, float, float, float]] = []
     best_snap_score = -1.0
     best_snap_frame: np.ndarray | None = None
 
@@ -680,29 +688,46 @@ def process_single_video(
         base_labels = [prompts[int(c)] for c in raw_cls[raw_keep].cpu().tolist()]
         base_flips, base_rate = baseline_monitor.step(base_boxes_np, base_labels)
 
-        # ---------------- RIGHT PANEL: Route 1 Zero-Shot Markov Active WBF + Continuous Log-Odds Tracker ----------------
+        # ---------------- RIGHT PANEL: Route 1 Zero-Shot Markov Active WBF + Closed-Loop Tracker ----------------
+        total_relook_rois += len(next_priority_rois)
         wbf_res = active_detector.detect(
             image=pil_img,
             text_labels=prompts,
             global_traj=g_traj,
             global_input_ids=g_in["input_ids"],
             max_per_image=80,
+            priority_rois=next_priority_rois if next_priority_rois else None,
         )
         total_views += wbf_res.num_views_run
 
         wbf_boxes_px = wbf_res.boxes_xyxy_norm * np.array([orig_w, orig_h, orig_w, orig_h], dtype=np.float32)
-        det_boxes, det_probs, det_q, det_w = merge_wbf_cross_class_objects(
+        low_thr = min(float(args.low_wbf_threshold), float(args.wbf_threshold))
+        all_boxes, all_probs, all_q, all_w = merge_wbf_cross_class_objects(
             boxes_px=wbf_boxes_px,
             scores=wbf_res.scores,
             class_ids=wbf_res.class_ids,
             w_arr=wbf_res.evidence_weights_W,
             num_classes=len(prompts),
-            min_score=args.wbf_threshold,
+            min_score=low_thr,
             merge_iou=0.52,
         )
 
-        # Retrieve nearest frozen Layer-6 visual embeddings for top global queries (fast Re-ID matching)
-        top_g = torch.where(raw_max >= 0.12)[0]
+        # Split into High-Confidence pool (track + spawn) and Low-Confidence pool (Re-ID recovery only)
+        high_mask = all_q >= float(args.wbf_threshold)
+        low_mask = ~high_mask
+
+        det_boxes = all_boxes[high_mask]
+        det_probs = all_probs[high_mask]
+        det_q = all_q[high_mask]
+        det_w = all_w[high_mask]
+
+        low_boxes = all_boxes[low_mask]
+        low_probs = all_probs[low_mask]
+        low_q = all_q[low_mask]
+        low_w = all_w[low_mask]
+
+        # Retrieve nearest frozen Layer-6 visual embeddings for global queries (lower threshold for Re-ID recovery)
+        top_g = torch.where(raw_max >= 0.07)[0]
         g_boxes_sub = raw_boxes_px[top_g].cpu().numpy() if top_g.numel() > 0 else np.zeros((0, 4), dtype=np.float32)
         g_embs_sub = (
             g_traj.layer_hidden_states[0, -1, top_g].float().cpu().numpy()
@@ -710,6 +735,7 @@ def process_single_video(
             else None
         )
         det_embs = match_embeddings_for_fused_boxes(det_boxes, g_boxes_sub, g_embs_sub)
+        low_embs = match_embeddings_for_fused_boxes(low_boxes, g_boxes_sub, g_embs_sub)
 
         tracks = tracker.step(
             boxes_xyxy=det_boxes,
@@ -717,6 +743,17 @@ def process_single_video(
             objectness_Q=det_q,
             evidence_W=det_w,
             query_embeddings=det_embs,
+            dt_sec=dt_sec,
+            low_boxes_xyxy=low_boxes,
+            low_class_probs=low_probs,
+            low_objectness_Q=low_q,
+            low_evidence_W=low_w,
+            low_query_embeddings=low_embs,
+            frame_size_hw=(orig_h, orig_w),
+        )
+        next_priority_rois = tracker.get_priority_relook_rois(
+            frame_size_hw=(orig_h, orig_w),
+            max_rois=args.max_macro_rois,
             dt_sec=dt_sec,
         )
 
@@ -726,7 +763,9 @@ def process_single_video(
         ]
 
         for tr in visible_tracks:
-            if tr.is_occluded_coasting:
+            if tr.is_low_conf_recovered:
+                total_low_conf_recoveries += 1
+            if tr.is_confirmed_occluded:
                 total_occluded_holds += 1
             else:
                 track_histories.setdefault(tr.track_id, []).append(tr.category_label)
@@ -756,7 +795,7 @@ def process_single_video(
 
         snap_interest = (
             len(visible_tracks)
-            + 2.0 * sum(1 for tr in visible_tracks if tr.is_occluded_coasting)
+            + 2.0 * sum(1 for tr in visible_tracks if tr.is_confirmed_occluded)
             + (2.0 if processed >= max(3, est_frames // 3) else 0.0)
         )
         if snap_interest > best_snap_score:
@@ -790,6 +829,8 @@ def process_single_video(
         "ours_label_flips": ours_flips,
         "ours_label_flicker_rate": round(ours_rate, 4),
         "occluded_hold_steps": total_occluded_holds,
+        "low_conf_recoveries": total_low_conf_recoveries,
+        "relook_rois_injected": total_relook_rois,
     }
 
 
@@ -807,6 +848,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--baseline-threshold", type=float, default=0.24)
     parser.add_argument("--wbf-threshold", type=float, default=0.20)
+    parser.add_argument("--low-wbf-threshold", type=float, default=0.09)
     parser.add_argument("--max-macro-rois", type=int, default=2)
     parser.add_argument("--output-dir", type=str, default="outputs/comparison_videos")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -874,7 +916,8 @@ def main() -> None:
             f"    -> 输出视频: {m['output_video']} ({m['frames_rendered']} 帧 @ {m['output_fps']} fps, 平均 {m['avg_views_per_frame']} 视角)\n"
             f"    -> 原论文模型闪烁/丢框翻转: {m['paper_baseline_flips']} 次 ({100.0*m['paper_baseline_flicker_rate']:.2f}%)\n"
             f"    -> 路线 1 升级模型标签翻转: {m['ours_label_flips']} 次 ({100.0*m['ours_label_flicker_rate']:.2f}%) | "
-            f"遮挡平滑保持: {m['occluded_hold_steps']} 帧步",
+            f"低分Re-ID捞回: {m['low_conf_recoveries']} 次 | 闭环ROI复查: {m['relook_rois_injected']} 个 | "
+            f"确认遮挡保持: {m['occluded_hold_steps']} 帧步",
             flush=True,
         )
     print("===================================================================================", flush=True)
