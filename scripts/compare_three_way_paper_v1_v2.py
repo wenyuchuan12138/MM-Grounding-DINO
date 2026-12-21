@@ -794,7 +794,7 @@ def main() -> None:
         freeze=True,
         device=args.device,
     )
-    backbone_params = int(sum(p.numel() for p in extractor.model.parameters()))
+    backbone_params = int(sum(p.numel() for p in extractor.parameters()))
     detector = MarkovActiveWBFDetector(
         extractor=extractor,
         device=args.device,
