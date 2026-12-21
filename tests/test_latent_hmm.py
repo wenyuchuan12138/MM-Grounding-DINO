@@ -79,3 +79,62 @@ def test_hmm_belief_gated_box_resists_sudden_layer6_drift() -> None:
     assert drift_hmm < drift_avg < drift_p6, (
         f"Expected HMM drift ({drift_hmm:.4f}) < naive avg ({drift_avg:.4f}) < layer6 ({drift_p6:.4f})"
     )
+
+
+def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
+    from src.backbone.llmdet_extractor import DecoderTrajectory
+    from src.hmm_decoder import NeuralHMMLoss, NeuralLatentHMMDecoder
+
+    model = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64, refiner_dim=128)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    assert 100_000 < n_params < 300_000, f"Unexpected Neural-HMM param count: {n_params}"
+
+    B, L, Q, T, Te = 2, 6, 16, 12, 10
+    logits = torch.randn(B, L, Q, T)
+    mask = torch.ones(B, T, dtype=torch.bool)
+    mask[:, Te:] = False
+    # Inject IEEE-754 -inf padding to verify NaN safety
+    logits[:, :, :, Te:] = float("-inf")
+    boxes = torch.rand(B, L, Q, 4).clamp(0.1, 0.9)
+    hidden = torch.randn(B, L, Q, 256)
+    enc_text = torch.randn(B, Te, 256)
+
+    traj = DecoderTrajectory(
+        layer_logits=logits,
+        layer_boxes=boxes,
+        layer_hidden_states=hidden,
+        init_reference_points=boxes[:, 0],
+        text_token_mask=mask,
+        encoder_text_hidden_state=enc_text,
+    )
+
+    model.eval()
+    out = model(traj)
+    assert torch.isfinite(out.final_logits).all() and torch.isfinite(out.final_boxes).all()
+    assert torch.allclose(out.state_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+    assert torch.allclose(out.transition_matrix.sum(dim=-1), torch.ones(3), atol=1e-5)
+
+    # Zero-init guarantee: exact Paper Layer-6 match at step 0
+    expected_logits = logits[:, -1].masked_fill(~mask.unsqueeze(1), -20.0).clamp(-20.0, 20.0)
+    assert torch.allclose(out.final_logits, expected_logits, atol=1e-5)
+    assert torch.allclose(out.final_boxes, boxes[:, -1], atol=1e-4)
+
+    # Gradient flow through neural emission head, transition matrix, and refiners
+    model.train()
+    out_tr = model(traj)
+    gt_boxes = [boxes[0, -1, :2].clone(), boxes[1, -1, :1].clone()]
+    gt_toks = [torch.zeros(2, T), torch.zeros(1, T)]
+    gt_toks[0][0, 1] = 1.0
+    gt_toks[0][1, 3] = 1.0
+    gt_toks[1][0, 2] = 1.0
+    ev_toks = [mask[0].clone(), mask[1].clone()]
+
+    criterion = NeuralHMMLoss()
+    losses = criterion(model, out_tr, traj, gt_boxes, gt_toks, ev_toks)
+    assert torch.isfinite(losses["total_loss"])
+    losses["total_loss"].backward()
+
+    assert model.log_A_raw.grad is not None and float(model.log_A_raw.grad.abs().sum()) > 0.0
+    assert model.emit_head[-1].weight.grad is not None and float(model.emit_head[-1].weight.grad.abs().sum()) > 0.0
+    assert model.sem_refiner[-1].weight.grad is not None and float(model.sem_refiner[-1].weight.grad.abs().sum()) > 0.0
+    assert model.box_refiner[-1].weight.grad is not None and float(model.box_refiner[-1].weight.grad.abs().sum()) > 0.0
