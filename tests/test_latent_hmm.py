@@ -83,21 +83,19 @@ def test_hmm_belief_gated_box_resists_sudden_layer6_drift() -> None:
 
 def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
     from src.backbone.llmdet_extractor import DecoderTrajectory
-    from src.hmm_decoder import NeuralHMMLoss, NeuralLatentHMMDecoder
+    from src.hmm_decoder import NeuralHMMLoss, NeuralLatentHMMDecoder, select_hmm_s1_macro_rois
 
-    model = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64, refiner_dim=128)
+    model = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    assert 100_000 < n_params < 300_000, f"Unexpected Neural-HMM param count: {n_params}"
+    assert 20_000 < n_params < 80_000, f"Expected pure Neural-HMM ~42K params, got {n_params}"
 
     B, L, Q, T, Te = 2, 6, 16, 12, 10
     logits = torch.randn(B, L, Q, T)
     mask = torch.ones(B, T, dtype=torch.bool)
     mask[:, Te:] = False
-    # Inject IEEE-754 -inf padding to verify NaN safety
     logits[:, :, :, Te:] = float("-inf")
     boxes = torch.rand(B, L, Q, 4).clamp(0.1, 0.9)
     hidden = torch.randn(B, L, Q, 256)
-    enc_text = torch.randn(B, Te, 256)
 
     traj = DecoderTrajectory(
         layer_logits=logits,
@@ -105,21 +103,21 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
         layer_hidden_states=hidden,
         init_reference_points=boxes[:, 0],
         text_token_mask=mask,
-        encoder_text_hidden_state=enc_text,
     )
 
     model.eval()
     out = model(traj)
-    assert torch.isfinite(out.final_logits).all() and torch.isfinite(out.final_boxes).all()
+    assert torch.isfinite(out.state_posteriors).all()
     assert torch.allclose(out.state_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
     assert torch.allclose(out.transition_matrix.sum(dim=-1), torch.ones(3), atol=1e-5)
+    assert torch.allclose(out.converged_belief, out.state_posteriors[:, -1, :, 2], atol=1e-6)
+    assert torch.allclose(out.transient_belief, out.state_posteriors[:, -1, :, 1], atol=1e-6)
 
-    # Zero-init guarantee: exact Paper Layer-6 match at step 0
-    expected_logits = logits[:, -1].masked_fill(~mask.unsqueeze(1), -20.0).clamp(-20.0, 20.0)
-    assert torch.allclose(out.final_logits, expected_logits, atol=1e-5)
-    assert torch.allclose(out.final_boxes, boxes[:, -1], atol=1e-4)
+    # Gentle calibration with beta=0.0 must leave probabilities strictly unchanged
+    raw_p = torch.rand(Q, 4)
+    assert torch.allclose(model.calibrate_phrase_probs(raw_p, out.converged_belief[0], beta=0.0), raw_p, atol=1e-6)
 
-    # Gradient flow through neural emission head, transition matrix, and refiners
+    # Gradient flow through strict 1-to-1 Hungarian NeuralHMMLoss
     model.train()
     out_tr = model(traj)
     gt_boxes = [boxes[0, -1, :2].clone(), boxes[1, -1, :1].clone()]
@@ -136,5 +134,18 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
 
     assert model.log_A_raw.grad is not None and float(model.log_A_raw.grad.abs().sum()) > 0.0
     assert model.emit_head[-1].weight.grad is not None and float(model.emit_head[-1].weight.grad.abs().sum()) > 0.0
-    assert model.sem_refiner[-1].weight.grad is not None and float(model.sem_refiner[-1].weight.grad.abs().sum()) > 0.0
-    assert model.box_refiner[-1].weight.grad is not None and float(model.box_refiner[-1].weight.grad.abs().sum()) > 0.0
+
+    # s1-driven POMDP ROI selection must focus on s1 cluster and ignore s0/s2 clusters
+    syn_boxes = torch.zeros(6, 12, 4)
+    syn_boxes[:, :4, :] = torch.tensor([0.20, 0.25, 0.05, 0.05])  # top-left s1 cluster
+    syn_boxes[:, 4:8, :] = torch.tensor([0.80, 0.80, 0.05, 0.05])  # bottom-right s2 cluster
+    syn_boxes[:, 8:, :] = torch.tensor([0.80, 0.20, 0.05, 0.05])  # top-right s0 cluster
+    syn_post = torch.zeros(6, 12, 3)
+    syn_post[:, :4, 1] = 0.85; syn_post[:, :4, 0] = 0.10; syn_post[:, :4, 2] = 0.05
+    syn_post[:, 4:8, 2] = 0.95; syn_post[:, 4:8, 1] = 0.03; syn_post[:, 4:8, 0] = 0.02
+    syn_post[:, 8:, 0] = 0.95; syn_post[:, 8:, 1] = 0.03; syn_post[:, 8:, 2] = 0.02
+
+    rois = select_hmm_s1_macro_rois(syn_boxes, syn_post, max_rois=2, roi_frac=0.54, min_cluster_energy=0.45)
+    assert len(rois) == 1
+    rx1, ry1, rx2, ry2 = rois[0]
+    assert rx1 <= 0.20 <= rx2 and ry1 <= 0.25 <= ry2
