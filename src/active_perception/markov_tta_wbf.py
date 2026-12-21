@@ -71,8 +71,15 @@ def select_markov_macro_rois(
     roi_frac: float = 0.54,
     min_cluster_energy: float = 0.65,
     sigma_grid: float = 0.012,
+    extra_grid: np.ndarray | None = None,
 ) -> list[tuple[float, float, float, float]]:
-    """Build 8x6 Markov Epistemic Divergence Field U(x, y) and select up to K Context-Preserving Macro-ROIs."""
+    """Build 8x6 Markov Epistemic Divergence Field U(x, y) and select up to K Context-Preserving Macro-ROIs.
+
+    When ``extra_grid`` (shape ``(6, 8)``) is supplied (V2 unified spatio-temporal POMDP),
+    it is added directly to the spatial uncertainty grid prior to 3x3 smoothing so both
+    spatial and temporal uncertainties compete uniformly inside the exact same field.
+    When ``extra_grid`` is ``None``, behavior is bit-for-bit identical to V1.
+    """
     if max_rois <= 0 or layer_boxes.shape[0] < 2:
         return []
 
@@ -91,7 +98,8 @@ def select_markov_macro_rois(
     eligible = (peak_p >= 0.06) & (peak_p <= 0.45) & (area <= 0.08) & (area >= 1e-5)
     u_score = torch.where(eligible, ent * (0.5 + delta_nwd), torch.zeros_like(ent))
 
-    if float(u_score.sum().item()) < min_cluster_energy:
+    extra_sum = float(np.asarray(extra_grid, dtype=np.float32).sum()) if extra_grid is not None else 0.0
+    if float(u_score.sum().item()) + extra_sum < min_cluster_energy:
         return []
 
     gx_bins, gy_bins = 8, 6
@@ -106,6 +114,11 @@ def select_markov_macro_rois(
         gx = min(gx_bins - 1, max(0, int(cx_np[q_i] * gx_bins)))
         gy = min(gy_bins - 1, max(0, int(cy_np[q_i] * gy_bins)))
         grid[gy, gx] += float(u_np[q_i])
+
+    if extra_grid is not None:
+        eg = np.asarray(extra_grid, dtype=np.float32)
+        if eg.shape == grid.shape:
+            grid = grid + eg
 
     # 3x3 spatial smoothing to find dense uncertain clusters rather than isolated noise pixels
     padded = np.pad(grid, 1, mode="edge")
@@ -408,16 +421,20 @@ class MarkovActiveWBFDetector:
         global_input_ids: torch.Tensor | None = None,
         max_per_image: int = 100,
         priority_rois: Sequence[tuple[float, float, float, float]] | None = None,
+        temporal_uncertainty_grid: np.ndarray | None = None,
+        temporal_lambda: float = 1.5,
     ) -> ActiveWBFResult:
         """Run zero-training Markov Active Perception + Cross-View WBF on one image.
 
         If ``global_traj`` and ``global_input_ids`` were already computed (e.g. during
         side-by-side baseline evaluation), reuses them directly so Global is never run twice!
 
-        When ``priority_rois`` is provided (e.g. from video tracker feedback), those
-        regions are prioritized ahead of spatial uncertainty ROIs within the same
-        ``max_macro_rois`` budget. Static image callers leave ``priority_rois=None``
-        for bit-for-bit identical behavior.
+        - When ``temporal_uncertainty_grid`` is provided (V2 unified spatio-temporal POMDP),
+          adds ``temporal_lambda * temporal_uncertainty_grid`` directly into the 8x6 Markov
+          epistemic field ``U_st(x, y, t)``.
+        - When ``priority_rois`` is provided (V1 heuristic tracker feedback), those regions
+          are prioritized ahead of spatial uncertainty ROIs within ``max_macro_rois``.
+        - Static image callers leave both as ``None`` for bit-for-bit identical behavior.
         """
         use_fp16 = self.device.startswith("cuda")
         tokenizer = getattr(self.extractor.processor, "tokenizer", None)
@@ -441,7 +458,12 @@ class MarkovActiveWBFDetector:
             text_labels=text_labels,
         )
 
-        # 1. Markov 6-layer Epistemic Divergence Field selects up to K Context-Preserving Macro-ROIs
+        # 1. Markov Epistemic Divergence Field selects up to K Context-Preserving Macro-ROIs
+        extra_grid = (
+            float(temporal_lambda) * np.asarray(temporal_uncertainty_grid, dtype=np.float32)
+            if temporal_uncertainty_grid is not None
+            else None
+        )
         if priority_rois:
             spatial_rois = select_markov_macro_rois(
                 layer_boxes=global_traj.layer_boxes[0],
@@ -449,6 +471,7 @@ class MarkovActiveWBFDetector:
                 max_rois=self.max_macro_rois,
                 roi_frac=self.roi_frac,
                 min_cluster_energy=self.min_cluster_energy,
+                extra_grid=extra_grid,
             )
             macro_rois = merge_priority_and_spatial_rois(
                 priority_rois=priority_rois,
@@ -462,6 +485,7 @@ class MarkovActiveWBFDetector:
                 max_rois=self.max_macro_rois,
                 roi_frac=self.roi_frac,
                 min_cluster_energy=self.min_cluster_energy,
+                extra_grid=extra_grid,
             )
 
         # 2. Collect auxiliary views (Horizontal Flip + Macro-ROIs) and run in ONE batched GPU forward pass
