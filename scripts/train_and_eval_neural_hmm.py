@@ -202,7 +202,7 @@ def train_neural_hmm(
         model.train()
         idxs = list(range(len(train_cache)))
         random.shuffle(idxs)
-        tr_tot = tr_hmm = 0.0
+        tr_tot = tr_hmm = tr_rank = 0.0
         steps = 0
         for s in range(0, len(idxs), batch_size):
             batch = [train_cache[i] for i in idxs[s : s + batch_size]]
@@ -215,11 +215,12 @@ def train_neural_hmm(
             optimizer.step()
             tr_tot += float(losses["total_loss"].item())
             tr_hmm += float(losses["loss_hmm_state"].item())
+            tr_rank += float(losses["loss_ranking"].item())
             steps += 1
         scheduler.step()
 
         model.eval()
-        val_tot = val_hmm = 0.0
+        val_tot = val_hmm = val_rank = 0.0
         vsteps = 0
         with torch.no_grad():
             for s in range(0, len(val_cache), batch_size):
@@ -229,24 +230,33 @@ def train_neural_hmm(
                 losses = criterion(model, out, traj, gt_b, gt_t, ev_t)
                 val_tot += float(losses["total_loss"].item())
                 val_hmm += float(losses["loss_hmm_state"].item())
+                val_rank += float(losses["loss_ranking"].item())
                 vsteps += 1
 
+        cur_beta = float(model.get_cal_beta().item())
         row = {
             "epoch": ep,
             "train_total": round(tr_tot / max(steps, 1), 4),
             "train_hmm_ce": round(tr_hmm / max(steps, 1), 4),
+            "train_rank": round(tr_rank / max(steps, 1), 4),
             "val_total": round(val_tot / max(vsteps, 1), 4),
             "val_hmm_ce": round(val_hmm / max(vsteps, 1), 4),
+            "val_rank": round(val_rank / max(vsteps, 1), 4),
+            "cal_beta": round(cur_beta, 4),
         }
         history.append(row)
-        print(f"[Epoch {ep:02d}/{epochs}] tr={row['train_total']:.4f} (ce={row['train_hmm_ce']:.4f}) | val={row['val_total']:.4f} (ce={row['val_hmm_ce']:.4f})", flush=True)
+        print(
+            f"[Epoch {ep:02d}/{epochs}] tr={row['train_total']:.4f} (ce={row['train_hmm_ce']:.4f}, rank={row['train_rank']:.4f}) "
+            f"| val={row['val_total']:.4f} (ce={row['val_hmm_ce']:.4f}, rank={row['val_rank']:.4f}) | beta={cur_beta:.4f}",
+            flush=True,
+        )
         if row["val_total"] < best_val:
             best_val = row["val_total"]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     save_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": best_state, "best_val_loss": best_val, "history": history}, save_path)
+    torch.save({"version": "route2.5", "state_dict": best_state, "best_val_loss": best_val, "history": history}, save_path)
     return history
 
 
@@ -299,18 +309,21 @@ def eval_benchmark_route2(
         # 1. Paper Layer-6 (1x)
         _collect_dets(raw_boxes, raw_probs, img_idx, dets_p6)
 
-        # 2. Pure Neural-HMM (1x Bayesian calibration, 0 semantic corruption)
+        # 2. Pure Neural-HMM Route 2.5 (1x Forward-Backward smoothed boxes + learned ranking beta)
         g_hmm = neural_hmm(g_traj)
-        probs_1x = neural_hmm.calibrate_phrase_probs(raw_probs, g_hmm.converged_belief[0], beta=pomdp_detector.belief_beta)
-        _collect_dets(raw_boxes, probs_1x, img_idx, dets_1x)
+        eff_beta = pomdp_detector._effective_beta()
+        stab_boxes_xyxy = box_cxcywh_to_xyxy(g_hmm.stabilized_boxes[0].float()).clamp(0.0, 1.0)
+        probs_1x = neural_hmm.calibrate_phrase_probs(raw_probs, g_hmm.converged_belief[0], beta=eff_beta)
+        _collect_dets(stab_boxes_xyxy, probs_1x, img_idx, dets_1x)
 
-        # 3. Route 2: Neural-HMM s1-Driven POMDP Active Re-Observation + s2 Bayesian WBF
+        # 3. Route 2.5: Adaptive-Scale s1-POMDP Active Re-Observation + s2 Bayesian WBF
         res_p = pomdp_detector.detect(
             image=sample.image,
             text_labels=class_names,
             global_traj=g_traj,
             global_input_ids=g_in["input_ids"],
             global_hmm_posteriors=g_hmm.state_posteriors[0],
+            global_stabilized_boxes=g_hmm.stabilized_boxes[0],
             max_per_image=100,
         )
         tot_views += res_p.num_views_run
@@ -400,7 +413,7 @@ def save_route2_figure(
                          color="white" if learned_A[r, c] > 0.55 else "black", fontweight="bold")
     fig.colorbar(im, ax=axes[2], fraction=0.046, pad=0.04)
 
-    fig.suptitle("Route 2: Pure 1-to-1 Hungarian Neural-HMM (~42K params) + s1-Driven POMDP Active Re-Observation")
+    fig.suptitle("Route 2.5: Forward-Backward Ranking-Calibrated Neural-HMM (~43K) + Adaptive-Scale s1-POMDP")
     fig.tight_layout()
     fig.savefig(out_png, dpi=180)
     plt.close(fig)
@@ -410,15 +423,15 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Route 2 Pure Neural-HMM (~42K params) + s1-POMDP training & 4-benchmark eval.")
     p.add_argument("--data-root", type=str, default="/content/data")
     p.add_argument("--backbone", type=str, default="mm_gdino_c3", choices=list(BACKBONE_REGISTRY.keys()))
-    p.add_argument("--coco-train-samples", type=int, default=600)
+    p.add_argument("--coco-train-samples", type=int, default=2000)
     p.add_argument("--coco-eval-samples", type=int, default=400)
     p.add_argument("--voc-samples", type=int, default=400)
     p.add_argument("--hardhat-samples", type=int, default=400)
-    p.add_argument("--top-k-queries", type=int, default=300)
-    p.add_argument("--epochs", type=int, default=12)
+    p.add_argument("--top-k-queries", type=int, default=180)
+    p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--belief-beta", type=float, default=0.15)
+    p.add_argument("--belief-beta", type=float, default=-1.0, help="<0 uses learned cal_beta from Neural-HMM.")
     p.add_argument("--max-macro-rois", type=int, default=2)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--output-dir", type=str, default="outputs/latent_hmm_step2")
@@ -441,18 +454,25 @@ def main() -> None:
     )
 
     coco_ann, coco_img_dir = ensure_coco_val2017(data_root)
-    full_coco = CocoDetectionDataset(
-        coco_ann, img_dir=coco_img_dir, max_samples=max(750 + args.coco_eval_samples, args.coco_train_samples + 100), shuffle_seed=2026
-    )
+    eval_start = 750
+    eval_end = 750 + args.coco_eval_samples
+    needed = max(eval_end + args.coco_train_samples, 1150 + args.coco_train_samples)
+    full_coco = CocoDetectionDataset(coco_ann, img_dir=coco_img_dir, max_samples=min(5000, needed), shuffle_seed=2026)
 
-    n_tr_end = min(args.coco_train_samples, 700)
-    n_val_start = max(n_tr_end - 80, int(0.85 * n_tr_end))
-    train_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, list(range(0, n_val_start))), full_coco.class_names, args.top_k_queries, 2, args.device)
-    val_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, list(range(n_val_start, n_tr_end))), full_coco.class_names, args.top_k_queries, 2, args.device)
+    # Strictly disjoint COCO training pool: [0..750) U [eval_end..end), never touching eval [750..1150)!
+    disjoint_pool = list(range(0, min(eval_start, len(full_coco)))) + list(range(min(eval_end, len(full_coco)), len(full_coco)))
+    disjoint_pool = disjoint_pool[: args.coco_train_samples]
+    n_val = max(120, int(0.10 * len(disjoint_pool)))
+    tr_indices = disjoint_pool[:-n_val]
+    va_indices = disjoint_pool[-n_val:]
+    print(f"[Route 2.5] Disjoint COCO pool: train={len(tr_indices)}, val={len(va_indices)}, heldout_eval={eval_start}..{eval_end}", flush=True)
+
+    train_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, tr_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
+    val_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, va_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
 
     neural_hmm = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64).to(args.device)
     n_params = int(sum(p.numel() for p in neural_hmm.parameters() if p.requires_grad))
-    print(f"[Route 2] Pure Neural-HMM trainable params: {n_params:,} ({100.0*n_params/172e6:.4f}% of frozen 172M backbone)", flush=True)
+    print(f"[Route 2.5] Pure Neural-HMM trainable params: {n_params:,} ({100.0*n_params/172e6:.4f}% of frozen 172M backbone)", flush=True)
 
     history = train_neural_hmm(
         neural_hmm, train_cache, val_cache, epochs=args.epochs, lr=args.lr,
@@ -463,6 +483,8 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    learned_beta = float(neural_hmm.get_cal_beta().item())
+    eff_beta = learned_beta if args.belief_beta < 0.0 else float(args.belief_beta)
     pomdp_detector = NeuralHMMPOMDPDetector(
         extractor=extractor,
         neural_hmm=neural_hmm,
@@ -471,7 +493,8 @@ def main() -> None:
         max_macro_rois=args.max_macro_rois,
         roi_frac=0.54,
         min_cluster_energy=0.45,
-        belief_beta=args.belief_beta,
+        belief_beta=eff_beta,
+        adaptive_scale=True,
     )
 
     benchmarks: dict[str, Any] = {}
@@ -511,10 +534,12 @@ def main() -> None:
     learned_A = torch.softmax(neural_hmm.log_A_raw.detach().cpu(), dim=-1).numpy()
 
     summary = {
-        "method": "Route 2: Pure 1-to-1 Hungarian Neural-HMM (~42K) + s1-Driven POMDP Active Re-Observation",
+        "method": "Route 2.5: Forward-Backward Ranking-Calibrated Neural-HMM (~43K) + Adaptive-Scale s1-POMDP",
         "backbone": spec["checkpoint"],
         "trainable_params": n_params,
-        "belief_beta": args.belief_beta,
+        "coco_train_pool_size": len(disjoint_pool),
+        "belief_beta": round(eff_beta, 4),
+        "learned_cal_beta": round(learned_beta, 4),
         "learned_transition_matrix": np.round(learned_A, 4).tolist(),
         "total_runtime_sec": round(time.perf_counter() - t0, 1),
         "paper_mmg_c3_reference": PAPER_MMG_C3_REFERENCE,
@@ -531,8 +556,8 @@ def main() -> None:
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     save_route2_figure(summary, obj_mean, bg_mean, learned_A, out_png)
 
-    print("\n================ ROUTE 2: PURE NEURAL-HMM + s1-POMDP vs. PAPER TABLE 3 & 14 ================", flush=True)
-    print(f"Pure Neural-HMM: {n_params:,} params (1-to-1 Hungarian, 0 semantic corruption, COCO-only trained)", flush=True)
+    print("\n================ ROUTE 2.5: FB NEURAL-HMM + ADAPTIVE s1-POMDP vs. PAPER TABLE 3 & 14 ================", flush=True)
+    print(f"Neural-HMM: {n_params:,} params | COCO pool: {len(disjoint_pool)} | Learned beta={learned_beta:.4f} (used={eff_beta:.4f})", flush=True)
     print(f"{'Benchmark':<31} | {'Paper L6':>9} | {'HMM 1x':>10} | {'HMM+POMDP':>17} | {'AP_S@50 (L6->R2)':>17} | {'Views':>5}", flush=True)
     print("-" * 116, flush=True)
     for dname, res in benchmarks.items():

@@ -172,10 +172,13 @@ def load_or_train_neural_hmm(
     neural_hmm = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64).to(device)
     if ckpt_path.is_file():
         print(f"[Step 3] Loading trained Neural-HMM checkpoint: {ckpt_path}", flush=True)
-        ckpt = torch.load(ckpt_path, map_location=device)
-        neural_hmm.load_state_dict(ckpt["state_dict"])
-        neural_hmm.eval()
-        return neural_hmm
+        try:
+            ckpt = torch.load(ckpt_path, map_location=device)
+            neural_hmm.load_state_dict(ckpt["state_dict"], strict=True)
+            neural_hmm.eval()
+            return neural_hmm
+        except RuntimeError as exc:
+            print(f"[Step 3] Incompatible older checkpoint ({exc}); retraining Route 2.5 checkpoint...", flush=True)
 
     print(f"[Step 3] Checkpoint not found at {ckpt_path}; training ~42K Neural-HMM on COCO-80 ({coco_train_samples} imgs, {epochs} epochs)...", flush=True)
     coco_ann, coco_img_dir = ensure_coco_val2017(data_root)
@@ -371,7 +374,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--show-rois", action="store_true", default=False)
     p.add_argument("--max-macro-rois", type=int, default=2)
     p.add_argument("--temporal-lambda", type=float, default=1.4)
-    p.add_argument("--belief-beta", type=float, default=0.15)
+    p.add_argument("--belief-beta", type=float, default=-1.0, help="<0 uses learned cal_beta from Neural-HMM.")
     p.add_argument("--coco-train-samples", type=int, default=600)
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--seed", type=int, default=2026)
@@ -399,6 +402,7 @@ def main() -> None:
     neural_hmm = load_or_train_neural_hmm(
         extractor, Path(args.ckpt), Path(args.data_root), args.coco_train_samples, args.epochs, args.device
     )
+    eff_beta = None if args.belief_beta < 0.0 else float(args.belief_beta)
     pomdp_detector = NeuralHMMPOMDPDetector(
         extractor=extractor,
         neural_hmm=neural_hmm,
@@ -407,7 +411,8 @@ def main() -> None:
         max_macro_rois=args.max_macro_rois,
         roi_frac=0.54,
         min_cluster_energy=0.45,
-        belief_beta=args.belief_beta,
+        belief_beta=eff_beta,
+        adaptive_scale=True,
     )
 
     results = [process_video_step3(vp, prompts, extractor, pomdp_detector, args, out_dir) for vp in videos]

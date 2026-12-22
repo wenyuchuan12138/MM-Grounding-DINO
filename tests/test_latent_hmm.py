@@ -108,16 +108,25 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
     model.eval()
     out = model(traj)
     assert torch.isfinite(out.state_posteriors).all()
+    assert torch.isfinite(out.smoothed_posteriors).all()
     assert torch.allclose(out.state_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+    assert torch.allclose(out.smoothed_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+    # Exact Forward-Backward boundary identity: gamma^(L) == alpha^(L)
+    assert torch.allclose(out.smoothed_posteriors[:, -1], out.state_posteriors[:, -1], atol=1e-5)
     assert torch.allclose(out.transition_matrix.sum(dim=-1), torch.ones(3), atol=1e-5)
     assert torch.allclose(out.converged_belief, out.state_posteriors[:, -1, :, 2], atol=1e-6)
     assert torch.allclose(out.transient_belief, out.state_posteriors[:, -1, :, 1], atol=1e-6)
+    assert 0.0 < float(model.get_cal_beta().item()) < 0.32
+    # Conservative stabilization keeps Layer-6 untouched when gamma5 <= 0.85
+    low_g5 = out.smoothed_posteriors[:, -2, :, 2] <= 0.85
+    if low_g5.any():
+        assert torch.allclose(out.stabilized_boxes[low_g5], boxes[:, -1][low_g5], atol=1e-5)
 
     # Gentle calibration with beta=0.0 must leave probabilities strictly unchanged
     raw_p = torch.rand(Q, 4)
     assert torch.allclose(model.calibrate_phrase_probs(raw_p, out.converged_belief[0], beta=0.0), raw_p, atol=1e-6)
 
-    # Gradient flow through strict 1-to-1 Hungarian NeuralHMMLoss
+    # Gradient flow through strict 1-to-1 Hungarian NeuralHMMLoss + Pairwise AP Ranking Loss
     model.train()
     out_tr = model(traj)
     gt_boxes = [boxes[0, -1, :2].clone(), boxes[1, -1, :1].clone()]
@@ -129,15 +138,15 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
 
     criterion = NeuralHMMLoss()
     losses = criterion(model, out_tr, traj, gt_boxes, gt_toks, ev_toks)
-    assert torch.isfinite(losses["total_loss"])
+    assert torch.isfinite(losses["total_loss"]) and "loss_ranking" in losses
     losses["total_loss"].backward()
 
     assert model.log_A_raw.grad is not None and float(model.log_A_raw.grad.abs().sum()) > 0.0
     assert model.emit_head[-1].weight.grad is not None and float(model.emit_head[-1].weight.grad.abs().sum()) > 0.0
 
-    # s1-driven POMDP ROI selection must focus on s1 cluster and ignore s0/s2 clusters
+    # s1-driven adaptive-scale POMDP ROI selection: tiny cluster zooms tighter (<0.46), medium stays wider (>=0.52)
     syn_boxes = torch.zeros(6, 12, 4)
-    syn_boxes[:, :4, :] = torch.tensor([0.20, 0.25, 0.05, 0.05])  # top-left s1 cluster
+    syn_boxes[:, :4, :] = torch.tensor([0.20, 0.25, 0.025, 0.025])  # top-left tiny s1 cluster
     syn_boxes[:, 4:8, :] = torch.tensor([0.80, 0.80, 0.05, 0.05])  # bottom-right s2 cluster
     syn_boxes[:, 8:, :] = torch.tensor([0.80, 0.20, 0.05, 0.05])  # top-right s0 cluster
     syn_post = torch.zeros(6, 12, 3)
@@ -145,10 +154,15 @@ def test_neural_hmm_zero_init_nan_safety_and_gradient_flow() -> None:
     syn_post[:, 4:8, 2] = 0.95; syn_post[:, 4:8, 1] = 0.03; syn_post[:, 4:8, 0] = 0.02
     syn_post[:, 8:, 0] = 0.95; syn_post[:, 8:, 1] = 0.03; syn_post[:, 8:, 2] = 0.02
 
-    rois = select_hmm_s1_macro_rois(syn_boxes, syn_post, max_rois=2, roi_frac=0.54, min_cluster_energy=0.45)
-    assert len(rois) == 1
-    rx1, ry1, rx2, ry2 = rois[0]
+    rois_tiny = select_hmm_s1_macro_rois(syn_boxes, syn_post, max_rois=2, roi_frac=0.54, min_cluster_energy=0.45, adaptive_scale=True)
+    assert len(rois_tiny) == 1
+    rx1, ry1, rx2, ry2 = rois_tiny[0]
     assert rx1 <= 0.20 <= rx2 and ry1 <= 0.25 <= ry2
+    assert (rx2 - rx1) < 0.46, f"Expected tight zoom (<0.46) for tiny cluster, got {rx2 - rx1:.3f}"
+
+    syn_boxes[:, :4, 2:] = 0.12  # medium s1 cluster -> wider ROI (>=0.52)
+    rois_med = select_hmm_s1_macro_rois(syn_boxes, syn_post, max_rois=2, roi_frac=0.54, min_cluster_energy=0.45, adaptive_scale=True)
+    assert len(rois_med) == 1 and (rois_med[0][2] - rois_med[0][0]) >= 0.52
 
 
 def test_ctmc_video_hmm_matrix_exp_occlusion_and_2d_grid() -> None:
