@@ -48,7 +48,13 @@ from scripts.render_side_by_side_videos import (
 from scripts.train_and_eval_neural_hmm import cache_neural_hmm_coco, train_neural_hmm
 from scripts.train_and_eval_universal_ovd import ensure_coco_val2017, set_seed
 from src.backbone.llmdet_extractor import LLMDetBackboneExtractor
-from src.hmm_decoder import CTMCHMMEntity, CTMCHMMVideoTracker, NeuralHMMPOMDPDetector, NeuralLatentHMMDecoder
+from src.hmm_decoder import (
+    CTMCHMMConfig,
+    CTMCHMMEntity,
+    CTMCHMMVideoTracker,
+    NeuralHMMPOMDPDetector,
+    NeuralLatentHMMDecoder,
+)
 from src.utils.datasets import CocoDetectionDataset
 from src.utils.geometry import box_cxcywh_to_xyxy
 
@@ -112,8 +118,7 @@ def render_ctmc_hmm_panel(
         color = get_category_color_bgr(ent.category_label, ent.best_class_idx)
         thickness = 2 if ent.visible_prob >= ent.occluded_prob else 1
         cv2.rectangle(panel, (x1, y1), (x2, y2), color, thickness, lineType=cv2.LINE_AA)
-        pres_pct = int(round(100.0 * ent.presence_prob))
-        tag = f"#{ent.track_id} {_pure_label(ent.category_label)} {pres_pct}%"
+        tag = f"#{ent.track_id} {_pure_label(ent.category_label)} {ent.display_score:.2f}"
         draw_label_pill(panel, tag, x1, y1 - 2, color, font_scale=0.41, placed_pills=placed, box_bottom_y=y2)
     return panel
 
@@ -150,7 +155,7 @@ def compose_hmm_frame(
 
     fy = hdr_h + ph + 29
     cv2.putText(canvas, f"Video: {video_name}  |  t={timestamp_sec:04.1f}s  |  Prompts: [{', '.join(prompts)}]", (14, fy), font, 0.46, COLOR_TEXT_LIGHT, 1, lineType=cv2.LINE_AA)
-    ftr_r = "Cyan dashed: Unified 2D-HMM s1 Macro-ROI  |  Solid: P(s2)>=P(s1), Thin: Occluded"
+    ftr_r = "Score: Calibrated EMA(Q) * HMM P(s2)  |  Solid: P(s2)>=P(s1), Thin: Occluded"
     (tw, _), _ = cv2.getTextSize(ftr_r, font, 0.42, 1)
     cv2.putText(canvas, ftr_r, (pw * 2 - tw - 14, fy), font, 0.42, COLOR_TEXT_MUTED, 1, lineType=cv2.LINE_AA)
     return canvas
@@ -210,7 +215,12 @@ def process_video_step3(
         est_frames = min(est_frames, args.max_frames)
 
     base_mon = BaselineFlickerMonitor(assoc_threshold=0.35, max_missed=max(4, int(round(0.8 * out_fps))))
-    ctmc_tracker = CTMCHMMVideoTracker(class_names=prompts)
+    ctmc_cfg = CTMCHMMConfig(
+        birth_min_Q=args.birth_threshold,
+        birth_min_W=args.birth_min_w,
+        obs_min_Q=args.obs_threshold,
+    )
+    ctmc_tracker = CTMCHMMVideoTracker(class_names=prompts, config=ctmc_cfg)
 
     raw_mp4 = out_dir / f"_raw_hmm_{vpath.stem}.mp4"
     final_mp4 = out_dir / f"compare_hmm_{vpath.stem}.mp4"
@@ -296,7 +306,7 @@ def process_video_step3(
         hmm_flips, hmm_rate = compute_track_label_flips(hmm_hist)
 
         left_p = render_baseline_pure_panel(frame_bgr, b_boxes, b_labels, b_scores, prompts)
-        right_p = render_ctmc_hmm_panel(frame_bgr, vis_entities, macro_rois=res.macro_rois)
+        right_p = render_ctmc_hmm_panel(frame_bgr, vis_entities, macro_rois=res.macro_rois if args.show_rois else None)
         composed = compose_hmm_frame(
             left_p,
             right_p,
@@ -355,7 +365,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--target-fps", type=float, default=8.0)
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--baseline-threshold", type=float, default=0.24)
-    p.add_argument("--obs-threshold", type=float, default=0.08)
+    p.add_argument("--birth-threshold", type=float, default=0.26)
+    p.add_argument("--birth-min-w", type=float, default=0.55)
+    p.add_argument("--obs-threshold", type=float, default=0.15)
+    p.add_argument("--show-rois", action="store_true", default=False)
     p.add_argument("--max-macro-rois", type=int, default=2)
     p.add_argument("--temporal-lambda", type=float, default=1.4)
     p.add_argument("--belief-beta", type=float, default=0.15)

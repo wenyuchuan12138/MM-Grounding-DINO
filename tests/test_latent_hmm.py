@@ -180,6 +180,31 @@ def test_ctmc_video_hmm_matrix_exp_occlusion_and_2d_grid() -> None:
     vis = tracker.visible_entities()
     assert len(vis) == 1 and vis[0].category_label == "head"
     assert vis[0].visible_prob > vis[0].occluded_prob
+    # Realistic calibrated display score (comparable to baseline 0.55, never saturates to fake 1.00!)
+    assert 0.30 < vis[0].display_score < 0.75, f"Expected realistic display_score, got {vis[0].display_score:.3f}"
+
+    # 2b. Weak noise detection (Q=0.16, W=0.35) must NOT spawn a new track
+    noise_bx = np.array([[600.0, 300.0, 820.0, 680.0]], dtype=np.float32)
+    tracker.step(
+        noise_bx,
+        np.array([[0.16, 0.02]], dtype=np.float32),
+        np.array([0.16], dtype=np.float32),
+        np.array([0.35], dtype=np.float32),
+        dt_sec=0.125,
+    )
+    assert len(tracker.entities) == 1, "Weak low-Q noise must not spawn a track"
+
+    # 2c. Same-class containment (full-body wrapping head) & overlapping double box must deduplicate
+    full_body_bx = np.array([[150.0, 100.0, 360.0, 520.0]], dtype=np.float32)  # wraps bx completely
+    overlap_head_bx = np.array([[220.0, 165.0, 270.0, 225.0]], dtype=np.float32)  # high IoU with bx
+    tracker.step(
+        np.concatenate([bx, full_body_bx, overlap_head_bx], axis=0),
+        np.array([[0.03, 0.55], [0.02, 0.30], [0.02, 0.32]], dtype=np.float32),
+        np.array([0.55, 0.30, 0.32], dtype=np.float32),
+        np.array([0.90, 0.70, 0.70], dtype=np.float32),
+        dt_sec=0.125,
+    )
+    assert len(tracker.entities) == 1, "Nested full-body and overlapping same-class duplicates must be removed"
 
     # 3. Temporary non-detection shifts belief into s1 (occluded) and projects onto the shared 2D-HMM grid
     empty = (np.zeros((0, 4), np.float32), np.zeros((0, 2), np.float32), np.zeros((0,), np.float32), np.zeros((0,), np.float32))
