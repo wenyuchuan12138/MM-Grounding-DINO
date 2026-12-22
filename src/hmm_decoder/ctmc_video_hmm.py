@@ -42,12 +42,12 @@ class CTMCHMMConfig:
     q20: float = 0.15  # Visible -> Absent
     q21: float = 0.45  # Visible -> Occluded
 
-    birth_min_Q: float = 0.26
-    birth_min_W: float = 0.55
-    obs_min_Q: float = 0.15
+    birth_min_Q: float = 0.23
+    birth_min_W: float = 0.40
+    obs_min_Q: float = 0.14
     prune_absent_prob: float = 0.62
-    display_min_presence: float = 0.50
-    display_min_score: float = 0.22
+    display_min_presence: float = 0.45
+    display_min_score: float = 0.20
     assoc_threshold: float = 0.36
     tau_cls_sec: float = 2.0
     focal_prior_threshold: float = 0.20
@@ -112,8 +112,8 @@ class CTMCHMMEntity:
 
     @property
     def display_score(self) -> float:
-        """Calibrated 0.XX detection confidence comparable to baseline (never saturates to fake 100%)."""
-        return float(np.clip(self.ema_score * (0.30 + 0.70 * self.visible_prob), 0.0, 0.99))
+        """Calibrated 0.XX detection confidence aligned to Focal scale (never saturates to fake 100%)."""
+        return float(np.clip(self.ema_score * (0.75 + 0.25 * self.presence_prob), 0.0, 0.99))
 
     @property
     def class_confidence(self) -> float:
@@ -259,7 +259,7 @@ class CTMCHMMVideoTracker:
                     q_scale = min(1.0, float(objectness_Q[c]) / max(self.config.birth_min_Q, 1e-6))
                     w_val = float(np.clip(evidence_W[c], 0.05, 0.98))
                     w_eff = float(np.clip(w_val * q_scale, 0.04, 0.98))
-                    alpha_box = 0.55 + 0.45 * q_scale
+                    alpha_box = 0.65 + 0.30 * q_scale
                     ent.box_xyxy = ((1.0 - alpha_box) * pred_boxes[tid] + alpha_box * boxes_xyxy[c]).astype(np.float32)
 
                     if norm_embs[c] is not None:
@@ -269,11 +269,12 @@ class CTMCHMMVideoTracker:
                             alpha_e = 0.15 + 0.10 * q_scale
                             ent.appearance_emb = _l2_normalize((1.0 - alpha_e) * ent.appearance_emb + alpha_e * norm_embs[c])
 
-                    # Quality-dependent Bayesian detection emission likelihood P(o | s0, s1, s2)
+                    # Focal-calibrated quality-dependent Bayesian emission likelihood P(o | s0, s1, s2)
                     q_val = float(np.clip(objectness_Q[c], 0.05, 0.95))
-                    p_o_s0 = float(np.clip(1.0 - 1.35 * q_val, 0.12, 0.88))
-                    p_o_s1 = float(np.clip(0.35 + 0.35 * (1.0 - w_eff), 0.25, 0.70))
-                    p_o_s2 = float(np.clip(0.20 + 0.80 * math.sqrt(q_val * w_eff), 0.20, 0.96))
+                    q_norm = float(np.clip((q_val - 0.12) / 0.28, 0.0, 1.0))
+                    p_o_s0 = float(np.clip(0.85 - 0.75 * q_norm, 0.10, 0.85))
+                    p_o_s1 = float(np.clip(0.35 + 0.30 * (1.0 - w_eff), 0.25, 0.65))
+                    p_o_s2 = float(np.clip(0.18 + 0.78 * math.sqrt(max(q_norm, 0.05) * w_eff), 0.18, 0.96))
                     emit = np.array([p_o_s0, p_o_s1, p_o_s2], dtype=np.float64)
                     post = pred_beliefs[tid] * emit
                     ent.state_belief = post / max(float(post.sum()), 1e-12)
@@ -354,15 +355,11 @@ class CTMCHMMVideoTracker:
         return [
             ent
             for ent in self.entities.values()
-            if (
+            if (ent.missed_frames == 0 and ent.ema_score >= self.config.display_min_score)
+            or (
                 ent.seen_frames >= 2
                 and ent.presence_prob >= self.config.display_min_presence
                 and ent.ema_score >= self.config.display_min_score
-            )
-            or (
-                ent.missed_frames == 0
-                and ent.last_Q >= max(self.config.birth_min_Q, 0.28)
-                and ent.last_W >= self.config.birth_min_W
             )
         ]
 

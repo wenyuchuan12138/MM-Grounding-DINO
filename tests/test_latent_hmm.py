@@ -181,7 +181,19 @@ def test_ctmc_video_hmm_matrix_exp_occlusion_and_2d_grid() -> None:
     assert len(vis) == 1 and vis[0].category_label == "head"
     assert vis[0].visible_prob > vis[0].occluded_prob
     # Realistic calibrated display score (comparable to baseline 0.55, never saturates to fake 1.00!)
-    assert 0.30 < vis[0].display_score < 0.75, f"Expected realistic display_score, got {vis[0].display_score:.3f}"
+    assert 0.40 < vis[0].display_score < 0.70, f"Expected realistic display_score, got {vis[0].display_score:.3f}"
+
+    # 2a. Zero-lag startup: a brand-new clear object (Q=0.30, W=0.50) must render IMMEDIATELY on Frame 1
+    fresh_tracker = CTMCHMMVideoTracker(class_names=["helmet", "head"])
+    fresh_tracker.step(
+        bx,
+        np.array([[0.30, 0.02]], dtype=np.float32),
+        np.array([0.30], dtype=np.float32),
+        np.array([0.50], dtype=np.float32),
+        dt_sec=0.125,
+    )
+    fresh_vis = fresh_tracker.visible_entities()
+    assert len(fresh_vis) == 1 and 0.22 < fresh_vis[0].display_score < 0.35
 
     # 2b. Weak noise detection (Q=0.16, W=0.35) must NOT spawn a new track
     noise_bx = np.array([[600.0, 300.0, 820.0, 680.0]], dtype=np.float32)
