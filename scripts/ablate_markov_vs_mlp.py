@@ -357,7 +357,7 @@ def eval_benchmark_markov_vs_mlp(
                 for tok_i in sp:
                     if tok_i < t_len:
                         ev_mask[tok_i] = True
-            clean_l = _sanitize_logits(g_traj.layer_logits[0], g_traj.text_token_mask[0] if g_traj.text_token_mask is not None else None)
+            clean_l = _sanitize_logits(g_traj.layer_logits, g_traj.text_token_mask)[0]
             p_all = torch.sigmoid(clean_l)
             if ev_mask.any():
                 p_all = p_all[:, :, ev_mask]
@@ -516,6 +516,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--max-macro-rois", type=int, default=2)
+    p.add_argument("--force-retrain", action="store_true", help="Force re-caching and retraining even if checkpoints exist.")
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--output-dir", type=str, default="outputs/markov_vs_mlp_ablation")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -547,10 +548,6 @@ def main() -> None:
     n_val = max(120, int(0.10 * len(disjoint_pool)))
     tr_indices = disjoint_pool[:-n_val]
     va_indices = disjoint_pool[-n_val:]
-    print(f"[Cache] Disjoint COCO-80 pool: train={len(tr_indices)}, val={len(va_indices)}, heldout_eval={eval_start}..{eval_end}", flush=True)
-
-    train_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, tr_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
-    val_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, va_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
 
     set_seed(args.seed)
     mem_mlp = MemorylessLayerMLPDecoder(d_model=256, hidden_dim=64).to(args.device)
@@ -570,26 +567,46 @@ def main() -> None:
         flush=True,
     )
 
-    hist_mem = train_controlled_3state_model(
-        "Memoryless-MLP", mem_mlp, train_cache, val_cache,
-        epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
-        device=args.device, save_path=out_dir / "best_memoryless_mlp.pt",
-    )
-    hist_cat = train_controlled_3state_model(
-        "Concat-6L-MLP", cat_mlp, train_cache, val_cache,
-        epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
-        device=args.device, save_path=out_dir / "best_concat_6l_mlp.pt",
-    )
-    hist_hmm = train_controlled_3state_model(
-        "Neural-HMM", neural_hmm, train_cache, val_cache,
-        epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
-        device=args.device, save_path=out_dir / "best_neural_hmm.pt",
-    )
+    ckpt_mem = out_dir / "best_memoryless_mlp.pt"
+    ckpt_cat = out_dir / "best_concat_6l_mlp.pt"
+    ckpt_hmm = out_dir / "best_neural_hmm.pt"
 
-    del train_cache, val_cache
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if (not args.force_retrain) and ckpt_mem.exists() and ckpt_cat.exists() and ckpt_hmm.exists():
+        print("[Resume] Found existing trained checkpoints for all 3 models — loading directly to skip 2000-img re-caching!", flush=True)
+        c_m = torch.load(ckpt_mem, map_location=args.device)
+        c_c = torch.load(ckpt_cat, map_location=args.device)
+        c_h = torch.load(ckpt_hmm, map_location=args.device)
+        mem_mlp.load_state_dict(c_m["state_dict"])
+        cat_mlp.load_state_dict(c_c["state_dict"])
+        neural_hmm.load_state_dict(c_h["state_dict"])
+        hist_mem = c_m.get("history", [])
+        hist_cat = c_c.get("history", [])
+        hist_hmm = c_h.get("history", [])
+    else:
+        print(f"[Cache] Disjoint COCO-80 pool: train={len(tr_indices)}, val={len(va_indices)}, heldout_eval={eval_start}..{eval_end}", flush=True)
+        train_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, tr_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
+        val_cache = cache_neural_hmm_coco(extractor, Subset(full_coco, va_indices), full_coco.class_names, args.top_k_queries, 2, args.device)
+
+        hist_mem = train_controlled_3state_model(
+            "Memoryless-MLP", mem_mlp, train_cache, val_cache,
+            epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
+            device=args.device, save_path=ckpt_mem,
+        )
+        hist_cat = train_controlled_3state_model(
+            "Concat-6L-MLP", cat_mlp, train_cache, val_cache,
+            epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
+            device=args.device, save_path=ckpt_cat,
+        )
+        hist_hmm = train_controlled_3state_model(
+            "Neural-HMM", neural_hmm, train_cache, val_cache,
+            epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed,
+            device=args.device, save_path=ckpt_hmm,
+        )
+
+        del train_cache, val_cache
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     beta_mem = float(mem_mlp.get_cal_beta().item())
     beta_cat = float(cat_mlp.get_cal_beta().item())

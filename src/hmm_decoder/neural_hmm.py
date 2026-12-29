@@ -51,10 +51,14 @@ def _sanitize_logits(logits: torch.Tensor, text_token_mask: torch.Tensor | None)
     """Replace IEEE-754 -inf/+inf/NaN padding logits safely to avoid (-inf)*0 = NaN."""
     clean = torch.nan_to_num(logits.float(), nan=-20.0, neginf=-20.0, posinf=20.0).clamp(-20.0, 20.0)
     if text_token_mask is not None:
-        m = text_token_mask
-        while m.ndim < clean.ndim:
-            m = m.unsqueeze(1)
-        clean = clean.masked_fill(~m.bool(), -20.0)
+        m = text_token_mask.bool()
+        if m.ndim == 1:
+            while m.ndim < clean.ndim:
+                m = m.unsqueeze(0)
+        else:
+            while m.ndim < clean.ndim:
+                m = m.unsqueeze(1)
+        clean = clean.masked_fill(~m, -20.0)
     return clean
 
 

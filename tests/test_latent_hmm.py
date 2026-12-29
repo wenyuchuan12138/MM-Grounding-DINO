@@ -318,3 +318,67 @@ def test_parameter_matched_mlp_baselines_parity_and_loss_compatibility() -> None
         losses["total_loss"].backward()
         grad_norm = sum(float(p.grad.abs().sum()) for p in m.parameters() if p.grad is not None)
         assert grad_norm > 0.0
+
+    # End-to-end mock evaluation & 3-panel plot smoke test for scripts/ablate_markov_vs_mlp.py
+    import tempfile
+    from types import SimpleNamespace
+    from PIL import Image
+    from scripts.ablate_markov_vs_mlp import _summarize_diag, eval_benchmark_markov_vs_mlp, save_markov_vs_mlp_figure
+    from src.hmm_decoder import NeuralHMMPOMDPDetector
+    from src.hmm_decoder.neural_hmm import _sanitize_logits
+
+    # Verify _sanitize_logits works for BOTH batched (1, 6, 14, 10) and unbatched (6, 14, 10)
+    assert _sanitize_logits(logits, mask).shape == (B, L, Q, T)
+    assert _sanitize_logits(logits[0], mask[0]).shape == (L, Q, T)
+
+    class _DummyExtractor:
+        def __init__(self) -> None:
+            self.processor = SimpleNamespace(tokenizer=None)
+
+        def prepare_inputs(self, images, labels, device="cpu"):
+            n = len(images) if isinstance(images, list) else 1
+            return {
+                "pixel_values": torch.zeros(n, 3, 64, 64),
+                "input_ids": torch.ones(n, 10, dtype=torch.long),
+            }
+
+        def __call__(self, pixel_values, input_ids, **kwargs):
+            n = pixel_values.shape[0]
+            lg = torch.randn(n, 6, 12, 10)
+            lg[:, :, :, 8:] = float("-inf")
+            mk = torch.ones(n, 10, dtype=torch.bool)
+            mk[:, 8:] = False
+            bx = torch.rand(n, 6, 12, 4).clamp(0.15, 0.85)
+            hd = torch.randn(n, 6, 12, 256)
+            return DecoderTrajectory(lg, bx, hd, bx[:, 0], mk)
+
+        def aggregate_phrase_scores(self, layer_logits, input_ids, tokenizer, text_labels):
+            return torch.sigmoid(torch.nan_to_num(layer_logits[:, : len(text_labels)], neginf=-20.0))
+
+        def match_label_token_spans(self, input_ids, tokenizer, class_names):
+            return [[1, 2], [4, 5]][: len(class_names)]
+
+    dummy_ext = _DummyExtractor()
+    dummy_ds = [
+        SimpleNamespace(
+            image=Image.new("RGB", (120, 120), (128, 128, 128)),
+            boxes_cxcywh=torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=torch.float32),
+            class_ids=torch.tensor([0], dtype=torch.long),
+        ),
+        SimpleNamespace(
+            image=Image.new("RGB", (120, 120), (90, 110, 130)),
+            boxes_cxcywh=torch.tensor([[0.3, 0.4, 0.15, 0.15]], dtype=torch.float32),
+            class_ids=torch.tensor([1], dtype=torch.long),
+        ),
+    ]
+    cat_det = NeuralHMMPOMDPDetector(dummy_ext, cat_mlp, device="cpu", max_macro_rois=1)  # type: ignore[arg-type]
+    hmm_det = NeuralHMMPOMDPDetector(dummy_ext, hmm, device="cpu", max_macro_rois=1)  # type: ignore[arg-type]
+    m_res, d_acc = eval_benchmark_markov_vs_mlp(
+        "DummyBench", dummy_ds, ["cat", "dog"], dummy_ext, mem_mlp, cat_mlp, hmm, cat_det, hmm_det, "cpu"  # type: ignore[arg-type]
+    )
+    assert "neural_hmm_pomdp" in m_res and "concat_6l_mlp_pomdp" in m_res
+    diag_sum = {k: _summarize_diag(v) for k, v in d_acc.items()}
+    with tempfile.TemporaryDirectory() as td:
+        png = Path(td) / "ablation.png"
+        save_markov_vs_mlp_figure({"benchmarks": {"DummyBench (Test)": m_res}, "three_state_diagnostics": diag_sum}, png)
+        assert png.exists() and png.stat().st_size > 1000
