@@ -243,6 +243,7 @@ class NeuralHMMPOMDPDetector:
         max_per_image: int = 100,
         temporal_s1_grid: np.ndarray | None = None,
         temporal_lambda: float = 1.4,
+        precomputed_view_cache: dict[tuple[str, tuple[int, int, int, int]], tuple[DecoderTrajectory, torch.Tensor]] | None = None,
     ) -> ActiveWBFResult:
         use_fp16 = self.device.startswith("cuda")
         tokenizer = getattr(self.extractor.processor, "tokenizer", None)
@@ -289,12 +290,14 @@ class NeuralHMMPOMDPDetector:
 
         w_px, h_px = image.size
         aux_images: list[Image.Image] = []
+        aux_keys: list[tuple[str, tuple[int, int, int, int]]] = []
         aux_meta: list[tuple[int, float, bool, tuple[float, float, float, float] | None]] = []
         view_regions: list[tuple[float, float, float, float]] = [(0.0, 0.0, 1.0, 1.0)]
         view_weights: list[float] = [self.global_weight]
 
         if self.enable_hflip:
             aux_images.append(ImageOps.mirror(image))
+            aux_keys.append(("hflip", (0, 0, w_px, h_px)))
             aux_meta.append((len(view_regions), self.hflip_weight, True, None))
             view_regions.append((0.0, 0.0, 1.0, 1.0))
             view_weights.append(self.hflip_weight)
@@ -307,6 +310,7 @@ class NeuralHMMPOMDPDetector:
             reg = (px1 / float(w_px), py1 / float(h_px), px2 / float(w_px), py2 / float(h_px))
             r_w = 0.95 if (rx2 - rx1) <= 0.46 else self.roi_weight
             aux_images.append(image.crop((px1, py1, px2, py2)))
+            aux_keys.append(("crop", (px1, py1, px2, py2)))
             aux_meta.append((len(view_regions), r_w, False, reg))
             view_regions.append(reg)
             view_weights.append(r_w)
@@ -320,35 +324,92 @@ class NeuralHMMPOMDPDetector:
         )
 
         if aux_images:
-            labels_batch = [list(text_labels) for _ in aux_images]
-            aux_in = self.extractor.prepare_inputs(aux_images, labels_batch, device=self.device)
-            with torch.amp.autocast("cuda", enabled=use_fp16):
-                aux_traj = self.extractor(
-                    pixel_values=aux_in["pixel_values"],
-                    input_ids=aux_in["input_ids"],
-                    token_type_ids=aux_in.get("token_type_ids"),
-                    attention_mask=aux_in.get("attention_mask"),
-                    pixel_mask=aux_in.get("pixel_mask"),
-                )
-            aux_hmm = self.neural_hmm(aux_traj)
-            for b_idx, (v_id, v_w, is_flip, roi_reg) in enumerate(aux_meta):
-                a_probs = self.extractor.aggregate_phrase_scores(
-                    aux_traj.layer_logits[b_idx, -1].float(),
-                    aux_in["input_ids"][b_idx : b_idx + 1],
-                    tokenizer=tokenizer,
-                    text_labels=text_labels,
-                )
-                a_dets = self._extract_view_detections(
-                    boxes_cxcywh=aux_hmm.stabilized_boxes[b_idx],
-                    phrase_probs=a_probs,
-                    s2_belief=aux_hmm.converged_belief[b_idx],
-                    view_id=v_id,
-                    view_weight=v_w,
-                    is_hflip=is_flip,
-                    roi_region=roi_reg,
-                )
-                for c, dlist in a_dets.items():
-                    merged_per_cls.setdefault(c, []).extend(dlist)
+            if precomputed_view_cache is None:
+                labels_batch = [list(text_labels) for _ in aux_images]
+                aux_in = self.extractor.prepare_inputs(aux_images, labels_batch, device=self.device)
+                with torch.amp.autocast("cuda", enabled=use_fp16):
+                    aux_traj = self.extractor(
+                        pixel_values=aux_in["pixel_values"],
+                        input_ids=aux_in["input_ids"],
+                        token_type_ids=aux_in.get("token_type_ids"),
+                        attention_mask=aux_in.get("attention_mask"),
+                        pixel_mask=aux_in.get("pixel_mask"),
+                    )
+                aux_hmm = self.neural_hmm(aux_traj)
+                for b_idx, (v_id, v_w, is_flip, roi_reg) in enumerate(aux_meta):
+                    a_probs = self.extractor.aggregate_phrase_scores(
+                        aux_traj.layer_logits[b_idx, -1].float(),
+                        aux_in["input_ids"][b_idx : b_idx + 1],
+                        tokenizer=tokenizer,
+                        text_labels=text_labels,
+                    )
+                    a_dets = self._extract_view_detections(
+                        boxes_cxcywh=aux_hmm.stabilized_boxes[b_idx],
+                        phrase_probs=a_probs,
+                        s2_belief=aux_hmm.converged_belief[b_idx],
+                        view_id=v_id,
+                        view_weight=v_w,
+                        is_hflip=is_flip,
+                        roi_region=roi_reg,
+                    )
+                    for c, dlist in a_dets.items():
+                        merged_per_cls.setdefault(c, []).extend(dlist)
+            else:
+                missing_idx = [i for i, k in enumerate(aux_keys) if k not in precomputed_view_cache]
+                if missing_idx:
+                    miss_imgs = [aux_images[i] for i in missing_idx]
+                    labels_batch = [list(text_labels) for _ in miss_imgs]
+                    miss_in = self.extractor.prepare_inputs(miss_imgs, labels_batch, device=self.device)
+                    with torch.amp.autocast("cuda", enabled=use_fp16):
+                        miss_traj = self.extractor(
+                            pixel_values=miss_in["pixel_values"],
+                            input_ids=miss_in["input_ids"],
+                            token_type_ids=miss_in.get("token_type_ids"),
+                            attention_mask=miss_in.get("attention_mask"),
+                            pixel_mask=miss_in.get("pixel_mask"),
+                        )
+                    for j, orig_i in enumerate(missing_idx):
+                        sub_traj = DecoderTrajectory(
+                            layer_logits=miss_traj.layer_logits[j : j + 1],
+                            layer_boxes=miss_traj.layer_boxes[j : j + 1],
+                            layer_hidden_states=(
+                                miss_traj.layer_hidden_states[j : j + 1]
+                                if miss_traj.layer_hidden_states is not None
+                                else None
+                            ),
+                            init_reference_points=(
+                                miss_traj.init_reference_points[j : j + 1]
+                                if miss_traj.init_reference_points is not None
+                                else None
+                            ),
+                            text_token_mask=(
+                                miss_traj.text_token_mask[j : j + 1]
+                                if miss_traj.text_token_mask is not None
+                                else None
+                            ),
+                        )
+                        precomputed_view_cache[aux_keys[orig_i]] = (sub_traj, miss_in["input_ids"][j : j + 1])
+
+                for i, (v_id, v_w, is_flip, roi_reg) in enumerate(aux_meta):
+                    sub_traj, sub_ids = precomputed_view_cache[aux_keys[i]]
+                    sub_hmm = self.neural_hmm(sub_traj)
+                    a_probs = self.extractor.aggregate_phrase_scores(
+                        sub_traj.layer_logits[0, -1].float(),
+                        sub_ids,
+                        tokenizer=tokenizer,
+                        text_labels=text_labels,
+                    )
+                    a_dets = self._extract_view_detections(
+                        boxes_cxcywh=sub_hmm.stabilized_boxes[0],
+                        phrase_probs=a_probs,
+                        s2_belief=sub_hmm.converged_belief[0],
+                        view_id=v_id,
+                        view_weight=v_w,
+                        is_hflip=is_flip,
+                        roi_region=roi_reg,
+                    )
+                    for c, dlist in a_dets.items():
+                        merged_per_cls.setdefault(c, []).extend(dlist)
 
         boxes, scores, cids, w_arr = cross_view_bayesian_wbf(
             per_class_view_dets=merged_per_cls,

@@ -58,6 +58,94 @@ def _sanitize_logits(logits: torch.Tensor, text_token_mask: torch.Tensor | None)
     return clean
 
 
+def extract_trajectory_kinematics(
+    traj: DecoderTrajectory,
+    sigma_grid: float = 0.012,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract identical per-layer boxes, hidden states, hidden deltas, and 9-D kinematics for HMM & MLP baselines."""
+    if traj.layer_hidden_states is None:
+        raise ValueError("DecoderTrajectory requires layer_hidden_states (B, L, Q, D).")
+
+    boxes = traj.layer_boxes.float().clamp(1e-4, 1.0 - 1e-4)
+    hidden = traj.layer_hidden_states.float()
+    logits = _sanitize_logits(traj.layer_logits, traj.text_token_mask)
+    B, L, Q, T = logits.shape
+    d_model = int(hidden.shape[-1])
+    device = logits.device
+
+    probs = torch.sigmoid(logits)
+    if T >= 2:
+        top2 = torch.topk(probs, k=2, dim=-1).values
+        p_peak = top2[..., 0]
+        sem_margin = (top2[..., 0] - top2[..., 1]).clamp(0.0, 1.0)
+    else:
+        p_peak = probs.max(dim=-1).values
+        sem_margin = p_peak
+
+    ent = binary_entropy(p_peak.clamp(1e-6, 1.0 - 1e-6))
+    log_area = torch.log((boxes[..., 2] * boxes[..., 3]).clamp(min=1e-6))
+
+    p_norm = probs.clamp(min=1e-6)
+    if traj.text_token_mask is not None:
+        m = traj.text_token_mask.bool().view(B, 1, 1, T)
+        p_norm = p_norm.masked_fill(~m, 1e-6)
+    p_norm = p_norm / p_norm.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    log_p_norm = torch.log(p_norm)
+
+    nwd_list = [torch.full((B, Q), 0.70, device=device, dtype=torch.float32)]
+    cons_list = [torch.full((B, Q), 0.70, device=device, dtype=torch.float32)]
+    kl_list = [torch.zeros((B, Q), device=device, dtype=torch.float32)]
+    dp_list = [torch.zeros((B, Q), device=device, dtype=torch.float32)]
+    dh_list = [torch.zeros((B, Q, d_model), device=device, dtype=torch.float32)]
+
+    for l_idx in range(1, L):
+        nwd_l = paired_nwd_cxcywh(boxes[:, l_idx], boxes[:, l_idx - 1], sigma_grid=sigma_grid)
+        nwd_list.append(nwd_l.clamp(0.0, 1.0))
+        diff_p = (probs[:, l_idx] - probs[:, l_idx - 1]).abs().max(dim=-1).values
+        cons_list.append((1.0 - 0.5 * diff_p).clamp(0.0, 1.0))
+
+        pl, pp = p_norm[:, l_idx], p_norm[:, l_idx - 1]
+        lpl, lpp = log_p_norm[:, l_idx], log_p_norm[:, l_idx - 1]
+        kl_sym = 0.5 * ((pl * (lpl - lpp)).sum(dim=-1) + (pp * (lpp - lpl)).sum(dim=-1))
+        kl_list.append(kl_sym.clamp(0.0, 2.0))
+
+        dp_list.append((p_peak[:, l_idx] - p_peak[:, l_idx - 1]).clamp(-1.0, 1.0))
+        dh_list.append(hidden[:, l_idx] - hidden[:, l_idx - 1])
+
+    kin_feats = torch.stack(
+        [
+            p_peak,
+            ent,
+            torch.stack(nwd_list, dim=1),
+            torch.stack(cons_list, dim=1),
+            log_area,
+            torch.linspace(0.0, 1.0, steps=L, device=device, dtype=torch.float32).view(1, L, 1).expand(B, L, Q),
+            sem_margin,
+            torch.stack(kl_list, dim=1),
+            torch.stack(dp_list, dim=1),
+        ],
+        dim=-1,
+    )  # (B, L, Q, 9)
+    dh = torch.stack(dh_list, dim=1)
+    return boxes, hidden, dh, kin_feats
+
+
+def stabilize_early_converged_boxes(
+    boxes: torch.Tensor,
+    posteriors: torch.Tensor,
+    sigma_grid: float = 0.012,
+) -> torch.Tensor:
+    """Conservatively stabilize Layer-6 boxes only when Layer-5 P(s2) > 0.85 and NWD(5,6) >= 0.85."""
+    b_last = boxes[:, -1]
+    if boxes.shape[1] >= 2:
+        b_prev = boxes[:, -2]
+        g5 = posteriors[:, -2, :, 2]
+        nwd56 = paired_nwd_cxcywh(b_last, b_prev, sigma_grid=sigma_grid)
+        w5 = 0.20 * ((g5 - 0.85) / 0.15).clamp(0.0, 1.0) * (nwd56 >= 0.85).float()
+        return (1.0 - w5.unsqueeze(-1)) * b_last + w5.unsqueeze(-1) * b_prev
+    return b_last
+
+
 class NeuralLatentHMMDecoder(nn.Module):
     """Pure category-agnostic 256-D Forward-Backward Neural 3-State HMM (~43K params)."""
 
@@ -104,72 +192,11 @@ class NeuralLatentHMMDecoder(nn.Module):
         return 0.32 * torch.sigmoid(self.raw_cal_beta)
 
     def forward(self, traj: DecoderTrajectory) -> NeuralHMMOutput:
-        if traj.layer_hidden_states is None:
-            raise ValueError("NeuralLatentHMMDecoder requires traj.layer_hidden_states (B, L, Q, D).")
+        boxes, hidden, dh, kin_feats = extract_trajectory_kinematics(traj, sigma_grid=self.sigma_grid)
+        B, L, Q, _ = boxes.shape
+        device = boxes.device
 
-        boxes = traj.layer_boxes.float().clamp(1e-4, 1.0 - 1e-4)
-        hidden = traj.layer_hidden_states.float()
-        logits = _sanitize_logits(traj.layer_logits, traj.text_token_mask)
-        B, L, Q, T = logits.shape
-        device = logits.device
-
-        # 1. Per-layer 9-D explicit Markov kinematics + 256-D neural emission logits
-        probs = torch.sigmoid(logits)
-        if T >= 2:
-            top2 = torch.topk(probs, k=2, dim=-1).values
-            p_peak = top2[..., 0]
-            sem_margin = (top2[..., 0] - top2[..., 1]).clamp(0.0, 1.0)
-        else:
-            p_peak = probs.max(dim=-1).values
-            sem_margin = p_peak
-
-        ent = binary_entropy(p_peak.clamp(1e-6, 1.0 - 1e-6))
-        log_area = torch.log((boxes[..., 2] * boxes[..., 3]).clamp(min=1e-6))
-
-        # Normalized token distributions for adjacent-layer symmetric KL divergence
-        p_norm = probs.clamp(min=1e-6)
-        if traj.text_token_mask is not None:
-            m = traj.text_token_mask.bool().view(B, 1, 1, T)
-            p_norm = p_norm.masked_fill(~m, 1e-6)
-        p_norm = p_norm / p_norm.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-        log_p_norm = torch.log(p_norm)
-
-        nwd_list = [torch.full((B, Q), 0.70, device=device, dtype=torch.float32)]
-        cons_list = [torch.full((B, Q), 0.70, device=device, dtype=torch.float32)]
-        kl_list = [torch.zeros((B, Q), device=device, dtype=torch.float32)]
-        dp_list = [torch.zeros((B, Q), device=device, dtype=torch.float32)]
-        dh_list = [torch.zeros((B, Q, self.d_model), device=device, dtype=torch.float32)]
-
-        for l_idx in range(1, L):
-            nwd_l = paired_nwd_cxcywh(boxes[:, l_idx], boxes[:, l_idx - 1], sigma_grid=self.sigma_grid)
-            nwd_list.append(nwd_l.clamp(0.0, 1.0))
-            diff_p = (probs[:, l_idx] - probs[:, l_idx - 1]).abs().max(dim=-1).values
-            cons_list.append((1.0 - 0.5 * diff_p).clamp(0.0, 1.0))
-
-            pl, pp = p_norm[:, l_idx], p_norm[:, l_idx - 1]
-            lpl, lpp = log_p_norm[:, l_idx], log_p_norm[:, l_idx - 1]
-            kl_sym = 0.5 * ((pl * (lpl - lpp)).sum(dim=-1) + (pp * (lpp - lpl)).sum(dim=-1))
-            kl_list.append(kl_sym.clamp(0.0, 2.0))
-
-            dp_list.append((p_peak[:, l_idx] - p_peak[:, l_idx - 1]).clamp(-1.0, 1.0))
-            dh_list.append(hidden[:, l_idx] - hidden[:, l_idx - 1])
-
-        kin_feats = torch.stack(
-            [
-                p_peak,
-                ent,
-                torch.stack(nwd_list, dim=1),
-                torch.stack(cons_list, dim=1),
-                log_area,
-                torch.linspace(0.0, 1.0, steps=L, device=device, dtype=torch.float32).view(1, L, 1).expand(B, L, Q),
-                sem_margin,
-                torch.stack(kl_list, dim=1),
-                torch.stack(dp_list, dim=1),
-            ],
-            dim=-1,
-        )  # (B, L, Q, 9)
-
-        emit_in = torch.cat([self.h_proj(hidden), self.dh_proj(torch.stack(dh_list, dim=1)), kin_feats], dim=-1)
+        emit_in = torch.cat([self.h_proj(hidden), self.dh_proj(dh), kin_feats], dim=-1)
         log_emit = F.log_softmax(self.emit_head(emit_in), dim=-1)
 
         # 2. Exact log-space Forward pass alpha^(l)
@@ -205,15 +232,7 @@ class NeuralLatentHMMDecoder(nn.Module):
         smoothed_posteriors = F.softmax(log_alphas + log_betas, dim=-1)
 
         # 4. Conservative early-convergence box stabilization (strictly untouched unless gamma5 > 0.85 & NWD56 >= 0.85)
-        b_last = boxes[:, -1]
-        if L >= 2:
-            b_prev = boxes[:, -2]
-            g5 = smoothed_posteriors[:, -2, :, 2]
-            nwd56 = paired_nwd_cxcywh(b_last, b_prev, sigma_grid=self.sigma_grid)
-            w5 = 0.20 * ((g5 - 0.85) / 0.15).clamp(0.0, 1.0) * (nwd56 >= 0.85).float()
-            stabilized_boxes = (1.0 - w5.unsqueeze(-1)) * b_last + w5.unsqueeze(-1) * b_prev
-        else:
-            stabilized_boxes = b_last
+        stabilized_boxes = stabilize_early_converged_boxes(boxes, smoothed_posteriors, sigma_grid=self.sigma_grid)
 
         alpha_last = state_posteriors[:, -1]
         return NeuralHMMOutput(
@@ -358,9 +377,13 @@ class NeuralHMMLoss(nn.Module):
         l_state = torch.stack(state_losses).mean() if state_losses else zero
         l_rank = torch.stack(rank_losses).mean() if rank_losses else zero
 
-        log_A = F.log_softmax(model.log_A_raw, dim=-1)
-        prior_A = model.prior_A.to(device=device, dtype=torch.float32).clamp(min=1e-6)
-        l_kl = F.kl_div(log_A, prior_A, reduction="batchmean")
+        log_a_param = getattr(model, "log_A_raw", None)
+        if log_a_param is not None and hasattr(model, "prior_A"):
+            log_A = F.log_softmax(log_a_param, dim=-1)
+            prior_A = model.prior_A.to(device=device, dtype=torch.float32).clamp(min=1e-6)
+            l_kl = F.kl_div(log_A, prior_A, reduction="batchmean")
+        else:
+            l_kl = zero
 
         total = l_state + self.ranking_weight * l_rank + self.prior_kl_weight * l_kl
         return {

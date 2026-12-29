@@ -260,3 +260,61 @@ def test_ctmc_video_hmm_matrix_exp_occlusion_and_2d_grid() -> None:
     rp = render_ctmc_hmm_panel(frame, vis, macro_rois=rois_2d)
     comp = compose_hmm_frame(lp, rp, "demo.mp4", 1.2, {"boxes": 1, "flips": 0, "rate": 0.0}, {"entities": 1, "flips": 0, "rate": 0.0, "avg_views": 3.5}, ["helmet", "head"])
     assert comp.shape == (648, 1920, 3)
+
+
+def test_parameter_matched_mlp_baselines_parity_and_loss_compatibility() -> None:
+    from src.backbone.llmdet_extractor import DecoderTrajectory
+    from src.hmm_decoder import (
+        MemorylessLayerMLPDecoder,
+        NeuralHMMLoss,
+        NeuralLatentHMMDecoder,
+        PlainConcatMLPDecoder,
+    )
+
+    hmm = NeuralLatentHMMDecoder(d_model=256, hidden_dim=64)
+    mem_mlp = MemorylessLayerMLPDecoder(d_model=256, hidden_dim=64)
+    cat_mlp = PlainConcatMLPDecoder(d_model=256, proj_dim=36, mlp_hidden=46, num_layers=6)
+
+    p_hmm = sum(p.numel() for p in hmm.parameters() if p.requires_grad)
+    p_mem = sum(p.numel() for p in mem_mlp.parameters() if p.requires_grad)
+    p_cat = sum(p.numel() for p in cat_mlp.parameters() if p.requires_grad)
+
+    assert p_hmm == 42_960, f"Expected Neural-HMM 42,960 params, got {p_hmm}"
+    assert abs(p_mem - p_hmm) <= 20, f"Expected Memoryless-MLP within 20 params of HMM, got {p_mem} vs {p_hmm}"
+    assert abs(p_cat - p_hmm) <= 100, f"Expected Concat-6L-MLP within 100 params of HMM, got {p_cat} vs {p_hmm}"
+    assert not hasattr(mem_mlp, "log_A_raw") and not hasattr(cat_mlp, "log_A_raw")
+
+    B, L, Q, T = 2, 6, 14, 10
+    logits = torch.randn(B, L, Q, T)
+    logits[:, :, :, 8:] = float("-inf")
+    mask = torch.ones(B, T, dtype=torch.bool)
+    mask[:, 8:] = False
+    boxes = torch.rand(B, L, Q, 4).clamp(0.1, 0.9)
+    hidden = torch.randn(B, L, Q, 256)
+    traj = DecoderTrajectory(
+        layer_logits=logits,
+        layer_boxes=boxes,
+        layer_hidden_states=hidden,
+        init_reference_points=boxes[:, 0],
+        text_token_mask=mask,
+    )
+
+    gt_boxes = [boxes[0, -1, :2].clone(), boxes[1, -1, :1].clone()]
+    gt_toks = [torch.zeros(2, T), torch.zeros(1, T)]
+    gt_toks[0][0, 1] = 1.0
+    gt_toks[0][1, 3] = 1.0
+    gt_toks[1][0, 2] = 1.0
+    ev_toks = [mask[0].clone(), mask[1].clone()]
+    criterion = NeuralHMMLoss()
+
+    for m in (mem_mlp, cat_mlp):
+        m.train()
+        out = m(traj)
+        assert out.state_posteriors.shape == (B, L, Q, 3)
+        assert torch.isfinite(out.state_posteriors).all()
+        assert torch.allclose(out.state_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+        losses = criterion(m, out, traj, gt_boxes, gt_toks, ev_toks)
+        assert torch.isfinite(losses["total_loss"]) and float(losses["loss_prior_kl"].item()) == 0.0
+        losses["total_loss"].backward()
+        grad_norm = sum(float(p.grad.abs().sum()) for p in m.parameters() if p.grad is not None)
+        assert grad_norm > 0.0
