@@ -178,8 +178,16 @@ class NeuralHMMPOMDPDetector:
         view_weight: float,
         is_hflip: bool = False,
         roi_region: tuple[float, float, float, float] | None = None,
+        last_posteriors: torch.Tensor | None = None,  # (Q, 3) optional full [P(s0), P(s1), P(s2)]
     ) -> dict[int, list[ViewDetection]]:
-        cal_probs = self.neural_hmm.calibrate_phrase_probs(phrase_probs, s2_belief, beta=self._effective_beta())
+        if (
+            self.belief_beta is None
+            and last_posteriors is not None
+            and hasattr(self.neural_hmm, "calibrate_with_posteriors")
+        ):
+            cal_probs = self.neural_hmm.calibrate_with_posteriors(phrase_probs, last_posteriors)  # type: ignore[operator]
+        else:
+            cal_probs = self.neural_hmm.calibrate_phrase_probs(phrase_probs, s2_belief, beta=self._effective_beta())
         stability = (0.5 + 0.5 * s2_belief.float()).clamp(0.5, 1.0)
 
         boxes_xyxy = box_cxcywh_to_xyxy(boxes_cxcywh.float()).clamp(0.0, 1.0)
@@ -321,6 +329,7 @@ class NeuralHMMPOMDPDetector:
             s2_belief=g_post[-1, :, 2],
             view_id=0,
             view_weight=self.global_weight,
+            last_posteriors=g_post[-1],
         )
 
         if aux_images:
@@ -351,6 +360,7 @@ class NeuralHMMPOMDPDetector:
                         view_weight=v_w,
                         is_hflip=is_flip,
                         roi_region=roi_reg,
+                        last_posteriors=aux_hmm.state_posteriors[b_idx, -1],
                     )
                     for c, dlist in a_dets.items():
                         merged_per_cls.setdefault(c, []).extend(dlist)
@@ -407,6 +417,7 @@ class NeuralHMMPOMDPDetector:
                         view_weight=v_w,
                         is_hflip=is_flip,
                         roi_region=roi_reg,
+                        last_posteriors=sub_hmm.state_posteriors[0, -1],
                     )
                     for c, dlist in a_dets.items():
                         merged_per_cls.setdefault(c, []).extend(dlist)

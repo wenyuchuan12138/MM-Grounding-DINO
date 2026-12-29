@@ -324,12 +324,51 @@ def test_parameter_matched_mlp_baselines_parity_and_loss_compatibility() -> None
     from types import SimpleNamespace
     from PIL import Image
     from scripts.ablate_markov_vs_mlp import _summarize_diag, eval_benchmark_markov_vs_mlp, save_markov_vs_mlp_figure
-    from src.hmm_decoder import NeuralHMMPOMDPDetector
+    from src.hmm_decoder import (
+        Concat6LMLP18Decoder,
+        CoxianInhomogeneousHMMDecoder,
+        HomogeneousMarkov18Decoder,
+        MemorylessMLP18Decoder,
+        NeuralHMMPOMDPDetector,
+        PhysicalTrajectoryHMMLoss,
+    )
     from src.hmm_decoder.neural_hmm import _sanitize_logits
 
     # Verify _sanitize_logits works for BOTH batched (1, 6, 14, 10) and unbatched (6, 14, 10)
     assert _sanitize_logits(logits, mask).shape == (B, L, Q, T)
     assert _sanitize_logits(logits[0], mask[0]).shape == (L, Q, T)
+
+    # Verify Route A 9-phase Coxian Inhomogeneous HMM & matched 18-D baselines parameter parity & exact probability laws
+    mem18 = MemorylessMLP18Decoder()
+    cat18 = Concat6LMLP18Decoder()
+    homo18 = HomogeneousMarkov18Decoder()
+    cox18 = CoxianInhomogeneousHMMDecoder()
+
+    p_mem18 = sum(p.numel() for p in mem18.parameters() if p.requires_grad)
+    p_cat18 = sum(p.numel() for p in cat18.parameters() if p.requires_grad)
+    p_homo18 = sum(p.numel() for p in homo18.parameters() if p.requires_grad)
+    p_cox18 = sum(p.numel() for p in cox18.parameters() if p.requires_grad)
+
+    # Coxian Dynamic-HMM must NOT use more parameters than the ~42.8K MLP/HMM baselines!
+    assert 41_500 <= p_cox18 <= p_cat18 <= 43_500, f"Unexpected param counts: cox={p_cox18}, cat={p_cat18}"
+    assert 41_500 <= p_mem18 <= 43_500 and 41_500 <= p_homo18 <= 43_500
+
+    phys_crit = PhysicalTrajectoryHMMLoss()
+    for m18 in (mem18, cat18, homo18, cox18):
+        m18.train()
+        o18 = m18(traj)
+        assert o18.state_posteriors.shape == (B, L, Q, 3)
+        assert o18.smoothed_posteriors.shape == (B, L, Q, 3)
+        assert torch.allclose(o18.state_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+        assert torch.allclose(o18.smoothed_posteriors.sum(dim=-1), torch.ones(B, L, Q), atol=1e-5)
+        assert torch.allclose(o18.smoothed_posteriors[:, -1], o18.state_posteriors[:, -1], atol=1e-5)
+        l_dict = phys_crit(m18, o18, traj, gt_boxes, gt_toks, ev_toks)
+        assert torch.isfinite(l_dict["total_loss"])
+        l_dict["total_loss"].backward()
+
+    out_cox_t, step_macro = cox18.forward_with_transitions(traj)
+    assert step_macro.shape == (B, L - 1, Q, 3, 3)
+    assert torch.allclose(step_macro.sum(dim=-1), torch.ones(B, L - 1, Q, 3), atol=1e-5)
 
     class _DummyExtractor:
         def __init__(self) -> None:
@@ -371,12 +410,12 @@ def test_parameter_matched_mlp_baselines_parity_and_loss_compatibility() -> None
             class_ids=torch.tensor([1], dtype=torch.long),
         ),
     ]
-    cat_det = NeuralHMMPOMDPDetector(dummy_ext, cat_mlp, device="cpu", max_macro_rois=1)  # type: ignore[arg-type]
-    hmm_det = NeuralHMMPOMDPDetector(dummy_ext, hmm, device="cpu", max_macro_rois=1)  # type: ignore[arg-type]
+    cat_det = NeuralHMMPOMDPDetector(dummy_ext, cat18, device="cpu", max_macro_rois=1, belief_beta=None)  # type: ignore[arg-type]
+    cox_det = NeuralHMMPOMDPDetector(dummy_ext, cox18, device="cpu", max_macro_rois=1, belief_beta=None)  # type: ignore[arg-type]
     m_res, d_acc = eval_benchmark_markov_vs_mlp(
-        "DummyBench", dummy_ds, ["cat", "dog"], dummy_ext, mem_mlp, cat_mlp, hmm, cat_det, hmm_det, "cpu"  # type: ignore[arg-type]
+        "DummyBench", dummy_ds, ["cat", "dog"], dummy_ext, mem18, cat18, homo18, cox18, cat_det, cox_det, "cpu"  # type: ignore[arg-type]
     )
-    assert "neural_hmm_pomdp" in m_res and "concat_6l_mlp_pomdp" in m_res
+    assert "coxian_dynamic_hmm_pomdp" in m_res and "concat_6l_mlp_pomdp" in m_res
     diag_sum = {k: _summarize_diag(v) for k, v in d_acc.items()}
     with tempfile.TemporaryDirectory() as td:
         png = Path(td) / "ablation.png"
