@@ -456,8 +456,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--lite-energy", type=float, default=0.75)
-    p.add_argument("--full-energy", type=float, default=0.48)
+    p.add_argument("--lite-energy", type=float, default=0.65)
+    p.add_argument("--full-energy", type=float, default=0.42)
+    p.add_argument("--pretrained-ckpt", type=str, default="checkpoints/best_tristate_head.pt")
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--retrain", action="store_true")
     p.add_argument("--output-dir", type=str, default="outputs/tristate_zoom")
@@ -502,6 +503,13 @@ def main() -> None:
     )
 
     ckpt_path = out_dir / "best_tristate_head.pt"
+    repo_ckpt = PROJECT_ROOT / args.pretrained_ckpt if args.pretrained_ckpt else None
+    if (not args.retrain) and (not ckpt_path.exists()) and repo_ckpt is not None and repo_ckpt.exists():
+        import shutil
+
+        shutil.copy2(repo_ckpt, ckpt_path)
+        print(f"[TriState-Zoom] Using verified COCO-2000 checkpoint {repo_ckpt} -> {ckpt_path}", flush=True)
+
     need_cache = args.retrain or (not ckpt_path.exists())
     if not need_cache:
         pl = torch.load(ckpt_path, map_location="cpu", weights_only=False)

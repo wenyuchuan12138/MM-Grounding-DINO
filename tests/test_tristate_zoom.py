@@ -174,6 +174,21 @@ def test_selective_zoom_1x_fast_exit_crop_cache_and_pareto_plot() -> None:
     rois = select_s1_zoom_rois(_make_traj(B=1).layer_boxes[0], head(_make_traj(B=1)).state_posteriors[0], min_cluster_energy=0.05)
     assert len(rois) >= 1
 
+    # Verify Unexplained-s1 Gating:
+    # 1) Same-class duplicate shadow inside a locked s2 large object MUST NOT trigger wasted zoom!
+    boxes_s = torch.full((6, 4, 4), 0.50)
+    boxes_s[-1, 0] = torch.tensor([0.50, 0.50, 0.40, 0.40])  # Large solved dog (area=0.16)
+    boxes_s[-1, 1] = torch.tensor([0.48, 0.48, 0.12, 0.12])  # Small duplicate dog ear inside box 0 (area=0.0144)
+    post_s = torch.tensor([[[0.90, 0.05, 0.05]] * 4] * 6, dtype=torch.float32)
+    post_s[-1, 0] = torch.tensor([0.05, 0.10, 0.85])  # Locked s2=0.85!
+    post_s[-1, 1] = torch.tensor([0.05, 0.88, 0.07])  # High s1=0.88 duplicate shadow!
+    probs_same = torch.tensor([[0.82, 0.02], [0.45, 0.02], [0.01, 0.01], [0.01, 0.01]])  # Both class 0 ('dog')
+    assert len(select_s1_zoom_rois(boxes_s, post_s, phrase_probs=probs_same, min_cluster_energy=0.30)) == 0
+
+    # 2) Different-class unresolved small object ('helmet' class 1) inside solved large 'person' (class 0) MUST STILL ZOOM!
+    probs_diff = torch.tensor([[0.82, 0.02], [0.02, 0.25], [0.01, 0.01], [0.01, 0.01]])  # Box 0='person', Box 1='helmet'!
+    assert len(select_s1_zoom_rois(boxes_s, post_s, phrase_probs=probs_diff, min_cluster_energy=0.30)) == 1
+
     ds = [
         _MockSample(
             image=Image.new("RGB", (128, 128)),

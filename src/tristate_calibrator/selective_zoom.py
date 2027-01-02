@@ -42,25 +42,61 @@ def select_s1_zoom_rois(
     state_posteriors: torch.Tensor,  # (L, Q, 3) [P(s0), P(s1), P(s2)]
     phrase_probs: torch.Tensor | None = None,  # (Q, C) optional semantic activity filter
     max_rois: int = 2,
-    min_cluster_energy: float = 0.55,
+    min_cluster_energy: float = 0.45,
     min_roi_frac: float = 0.38,
     max_roi_frac: float = 0.56,
     default_roi_frac: float = 0.50,
+    max_candidate_area: float = 0.050,
+    solved_s2_thr: float = 0.36,
 ) -> list[tuple[float, float, float, float]]:
-    """Select up to K continuous-centroid adaptive-scale ROIs driven purely by P(s1) ambiguity."""
+    """Select up to K continuous-centroid adaptive-scale ROIs from UNEXPLAINED P(s1) ambiguity.
+
+    Crucially, any s1 duplicate/sub-part query that is already covered or contained inside a
+    confident locked P(s2) global object of the *same class* has its zoom urgency zeroed out:
+      - Easy images with already-solved large objects (e.g. PascalVOC dogs/cars) fast-exit at 1.00x;
+      - Nested different-class small objects (e.g. HardHat 'helmet'/'head' inside 'person', or
+        COCO 'tie'/'handbag' inside 'person') preserve 100% of their zoom urgency!
+    """
     if max_rois <= 0 or state_posteriors.shape[0] == 0:
         return []
 
     b_last = layer_boxes[-1].detach().float()
     s1 = state_posteriors[-1, :, 1].detach().float()
-    area = b_last[:, 2].clamp(min=0.0) * b_last[:, 3].clamp(min=0.0)
+    s2 = state_posteriors[-1, :, 2].detach().float()
+    area = (b_last[:, 2].clamp(min=0.0) * b_last[:, 3].clamp(min=0.0)).clamp(min=1e-8)
 
-    eligible = (area >= 1e-5) & (area <= 0.085) & (s1 >= 0.16)
+    eligible = (area >= 1e-5) & (area <= max_candidate_area) & (s1 >= 0.18) & (s1 > s2)
+    b_xy = box_cxcywh_to_xyxy(b_last).clamp(0.0, 1.0)
+
     if phrase_probs is not None and phrase_probs.numel() > 0:
-        eligible &= phrase_probs.detach().float().max(dim=-1).values >= 0.035
+        p_det = phrase_probs.detach().float()
+        peak_p, dom_cls = p_det.max(dim=-1)
+        eligible &= peak_p >= 0.04
+        solved_anchor = (s2 >= solved_s2_thr) & (peak_p >= 0.28) & (area >= 0.008)
+    else:
+        dom_cls = None
+        solved_anchor = (s2 >= solved_s2_thr) & (area >= 0.008)
+
+    if bool(eligible.any().item()) and bool(solved_anchor.any().item()):
+        anch_xy = b_xy[solved_anchor]  # (A, 4)
+        lt = torch.maximum(b_xy[:, None, :2], anch_xy[None, :, :2])
+        rb = torch.minimum(b_xy[:, None, 2:], anch_xy[None, :, 2:])
+        wh = (rb - lt).clamp(min=0.0)
+        inter = wh[:, :, 0] * wh[:, :, 1]  # (Q, A)
+        anch_area = ((anch_xy[:, 2] - anch_xy[:, 0]).clamp(min=0.0) * (anch_xy[:, 3] - anch_xy[:, 1]).clamp(min=0.0)).clamp(min=1e-8)
+        iou_qa = inter / (area[:, None] + anch_area[None, :] - inter).clamp(min=1e-6)
+        # Containment IoA: catches small sub-part duplicate shadows (e.g. dog ear) inside a solved large dog!
+        ioa_in_anchor = inter / area[:, None]
+        geom_covered = (iou_qa >= 0.30) | ((ioa_in_anchor >= 0.55) & (anch_area[None, :] >= area[:, None]))
+        if dom_cls is not None:
+            same_cls = dom_cls[:, None] == dom_cls[solved_anchor][None, :]
+            explained_by_s2 = (geom_covered & same_cls).any(dim=-1)
+        else:
+            explained_by_s2 = (iou_qa >= 0.45).any(dim=-1)
+        eligible &= ~explained_by_s2
 
     # Small unresolved clusters carry higher expected resolution gain under 2x zoom
-    small_boost = 1.0 + 0.25 * (1.0 - torch.sqrt(area / 0.085).clamp(0.0, 1.0))
+    small_boost = 1.0 + 0.25 * (1.0 - torch.sqrt(area / max(max_candidate_area, 1e-4)).clamp(0.0, 1.0))
     u_score = torch.where(eligible, s1 * small_boost, torch.zeros_like(s1))
     if float(u_score.sum().item()) < min_cluster_energy:
         return []
@@ -198,6 +234,10 @@ def scale_aware_cross_view_wbf(
             items: list[ViewDetection] = cl["items"]  # type: ignore[assignment]
             view_ids_set: set[int] = cl["view_ids"]  # type: ignore[assignment]
             b_area = max(0.0, float((fbox[2] - fbox[0]) * (fbox[3] - fbox[1])))
+            max_stab = max(float(it.stability) for it in items)
+            # Protect already-locked global detections (stability >= 0.72 -> P(s2) >= 0.44) from context-starved crop misses
+            has_locked_global = any(is_full_view[it.view_id] for it in items) and (max_stab >= 0.72)
+            miss_crop_factor = 1.0 - 0.65 * min(1.0, max(0.0, (max_stab - 0.72) / 0.23)) if has_locked_global else 1.0
 
             w_cover = 0.0
             for v_id, (vx1, vy1, vx2, vy2) in enumerate(view_regions):
@@ -209,6 +249,8 @@ def scale_aware_cross_view_wbf(
                         obs_g = min(1.0, 0.35 + 0.65 * float(np.sqrt(b_area / max(small_ref_area, 1e-6))))
                         w_cover += view_weights[v_id] * obs_g
                 else:
+                    roi_area = max(1e-6, float((vx2 - vx1) * (vy2 - vy1)))
+                    eff_max_area = min(max_roi_box_area, 0.32 * roi_area)
                     margin = 0.015
                     inside_roi = (
                         fbox[0] >= vx1 + (margin if vx1 > 0.005 else 0.0)
@@ -216,8 +258,10 @@ def scale_aware_cross_view_wbf(
                         and fbox[2] <= vx2 - (margin if vx2 < 0.995 else 0.0)
                         and fbox[3] <= vy2 - (margin if vy2 < 0.995 else 0.0)
                     )
-                    if inside_roi and b_area <= max_roi_box_area:
+                    if v_id in view_ids_set:
                         w_cover += view_weights[v_id]
+                    elif inside_roi and b_area <= eff_max_area:
+                        w_cover += view_weights[v_id] * miss_crop_factor
 
             w_contrib = sum(it.view_weight for it in items)
             w_cover = max(w_cover, w_contrib, 1e-6)
@@ -310,7 +354,8 @@ class SelectiveZoomDetector:
                 dim=-1,
             ).clamp(0.0, 1.0)
             mapped_area = (boxes_xyxy[:, 2] - boxes_xyxy[:, 0]) * (boxes_xyxy[:, 3] - boxes_xyxy[:, 1])
-            valid_mask &= mapped_area <= self.max_roi_box_area
+            eff_max_area = min(self.max_roi_box_area, 0.32 * max(1e-6, rw * rh))
+            valid_mask &= mapped_area <= eff_max_area
 
         per_cls: dict[int, list[ViewDetection]] = {}
         for c in range(cal_probs.shape[1]):
