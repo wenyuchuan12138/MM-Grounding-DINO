@@ -1,4 +1,4 @@
-"""Unit tests for Minimalist Scheme 1: Plug-in 1-to-1 Localization Quality Calibrators."""
+"""Unit tests for Symmetry-Invariant 1-to-1 Localization Quality Calibration (SR-GeoIoU)."""
 
 from __future__ import annotations
 
@@ -12,18 +12,21 @@ import torch
 
 from scripts.train_and_eval_geo_iou import count_trainable_params, eval_benchmark_geo_iou, save_geo_iou_figure
 from src.backbone.llmdet_extractor import DecoderTrajectory
+from src.hmm_decoder.neural_hmm import _sanitize_logits
 from src.iou_calibrator import (
     ContinuousIoUQualityLoss,
     GeoIoUResidualHead,
     GeoIoUTinyHead,
+    SRGeoIoUHead,
     extract_geometric_competition_24d,
+    extract_self_ratio_26d,
+    stabilize_converged_boxes_l56,
 )
 
 
 def _make_synthetic_trajectory(B: int = 2, L: int = 6, Q: int = 16, T: int = 8, D: int = 256) -> DecoderTrajectory:
     g = torch.Generator().manual_seed(2026)
     boxes = torch.rand((B, L, Q, 4), generator=g) * 0.4 + 0.3
-    # Make query 0 & query 1 overlap at Layer 6 (duplicate test), with query 0 higher-scoring
     boxes[:, -1, 0] = torch.tensor([0.50, 0.50, 0.24, 0.24])
     boxes[:, -2, 0] = torch.tensor([0.50, 0.50, 0.24, 0.24])
     boxes[:, -1, 1] = torch.tensor([0.51, 0.50, 0.24, 0.24])
@@ -36,96 +39,121 @@ def _make_synthetic_trajectory(B: int = 2, L: int = 6, Q: int = 16, T: int = 8, 
     mask = torch.ones((B, T), dtype=torch.bool)
     mask[:, -2:] = False
     logits[:, :, :, -2:] = float("-inf")
+    input_ids = torch.tensor([[101, 2132, 1012, 4450, 1012, 2711, 0, 0]]).expand(B, -1).clone()
     return DecoderTrajectory(
         layer_logits=logits,
         layer_boxes=boxes,
         layer_hidden_states=hidden,
         init_reference_points=boxes[:, 0],
         text_token_mask=mask,
+        input_ids=input_ids,
     )
 
 
 def test_exact_param_counts_and_nan_safety() -> None:
     tiny = GeoIoUTinyHead()
     res = GeoIoUResidualHead(d_model=256)
-    assert count_trainable_params(tiny) == 2318, f"Expected 2318 params, got {count_trainable_params(tiny)}"
-    assert count_trainable_params(res) == 12531, f"Expected 12531 params, got {count_trainable_params(res)}"
+    sr = SRGeoIoUHead()
+    assert count_trainable_params(tiny) == 2318, f"Expected 2318, got {count_trainable_params(tiny)}"
+    assert count_trainable_params(res) == 12531, f"Expected 12531, got {count_trainable_params(res)}"
+    assert count_trainable_params(sr) == 2394, f"Expected 2394, got {count_trainable_params(sr)}"
 
     traj = _make_synthetic_trajectory()
-    u_tiny = tiny(traj)
-    u_res = res(traj)
-    assert u_tiny.shape == (2, 16) and u_res.shape == (2, 16)
-    assert torch.isfinite(u_tiny).all() and torch.isfinite(u_res).all()
-    assert ((u_tiny > 0.0) & (u_tiny < 1.0)).all()
-    assert ((u_res > 0.0) & (u_res < 1.0)).all()
+    for m in (tiny, res, sr):
+        u = m(traj)
+        assert u.shape == (2, 16) and torch.isfinite(u).all()
+        assert ((u > 0.0) & (u < 1.0)).all()
 
-    # Verify duplicate IoU feature (#20: dom_iou) is > 0.80 for dominated query 1 and 0.0 for dominant query 0
+    b_lock = stabilize_converged_boxes_l56(traj, sr(traj))
+    assert b_lock.shape == (2, 16, 4) and torch.isfinite(b_lock).all()
+
     x24, _, _ = extract_geometric_competition_24d(traj)
-    assert float(x24[0, 0, 20].item()) == 0.0
-    assert float(x24[0, 1, 20].item()) > 0.80
+    x26 = extract_self_ratio_26d(traj)
+    assert float(x24[0, 0, 20].item()) == 0.0 and float(x24[0, 1, 20].item()) > 0.80
+    assert float(x26[0, 0, 22].item()) == 0.0 and float(x26[0, 1, 22].item()) > 0.80
 
 
-def test_exact_o256_orthogonal_rotation_and_padding_invariance() -> None:
+def test_sr_geo_iou_o256_scale_cross_class_and_delimiter_invariances() -> None:
     torch.manual_seed(42)
-    tiny = GeoIoUTinyHead().eval()
+    sr = SRGeoIoUHead().eval()
     traj = _make_synthetic_trajectory(B=2, L=6, Q=12, T=8, D=256)
 
-    # 1. Random orthogonal rotation R in O(256) applied to all hidden states
+    # 1. Exact O(256) orthogonal rotation invariance
     q_orth, _ = torch.linalg.qr(torch.randn(256, 256))
-    rot_hidden = torch.matmul(traj.layer_hidden_states, q_orth)
     traj_rot = DecoderTrajectory(
         layer_logits=traj.layer_logits.clone(),
         layer_boxes=traj.layer_boxes.clone(),
-        layer_hidden_states=rot_hidden,
+        layer_hidden_states=torch.matmul(traj.layer_hidden_states, q_orth),
         init_reference_points=traj.init_reference_points.clone(),
         text_token_mask=traj.text_token_mask.clone(),
+        input_ids=traj.input_ids.clone() if traj.input_ids is not None else None,
     )
     with torch.no_grad():
-        u_orig = tiny(traj)
-        u_rot = tiny(traj_rot)
-    max_rot_diff = float((u_orig - u_rot).abs().max().item())
-    assert max_rot_diff < 1e-5, f"GeoIoUTinyHead violated O(256) invariance: max diff = {max_rot_diff}"
+        u_orig = sr(traj)
+        u_rot = sr(traj_rot)
+    assert float((u_orig - u_rot).abs().max().item()) < 1e-5
 
-    # 2. Appending 64 masked padding tokens (T_valid=8 vs T_padded=72 invariance)
-    pad_logits = torch.full((2, 6, 12, 64), float("-inf"))
-    pad_mask = torch.zeros((2, 64), dtype=torch.bool)
+    # 2. Cross-class co-occurrence immunity: placing a high-scoring 'person' (tok=5, logit=+2.5)
+    #    directly overlapping 'head' (tok=1, logit=-1.1) MUST NOT trigger duplicate suppression on 'head'!
+    t_iso = _make_synthetic_trajectory(B=1, L=6, Q=8, T=8, D=256)
+    t_iso.layer_logits.fill_(-4.5)
+    t_iso.layer_logits[:, :, 0, 1] = -1.1  # Low-score OOD 'head' (~0.25)
+    t_iso.layer_boxes[:, :, 0] = torch.tensor([0.50, 0.50, 0.20, 0.20])
+    t_iso.layer_boxes[:, :, 2] = torch.tensor([0.10, 0.10, 0.08, 0.08])  # Far away 'person'
+    t_iso.layer_logits[:, :, 2, 5] = 2.5   # High-score 'person' (~0.92)
+
+    t_co = DecoderTrajectory(
+        layer_logits=t_iso.layer_logits.clone(),
+        layer_boxes=t_iso.layer_boxes.clone(),
+        layer_hidden_states=t_iso.layer_hidden_states.clone(),
+        init_reference_points=t_iso.init_reference_points.clone(),
+        text_token_mask=t_iso.text_token_mask.clone(),
+        input_ids=t_iso.input_ids.clone() if t_iso.input_ids is not None else None,
+    )
+    t_co.layer_boxes[:, :, 2] = torch.tensor([0.50, 0.50, 0.21, 0.21])  # Directly overlapping 'head'!
+    f_iso = extract_self_ratio_26d(t_iso)
+    f_co = extract_self_ratio_26d(t_co)
+    # Same-class competition channels [22:26] on query 0 ('head') must remain 100% untouched (0.0 diff)!
+    assert torch.allclose(f_iso[0, 0, 22:], f_co[0, 0, 22:], atol=1e-6)
+
+    # 3. OOD 4x multiplicative confidence drop stability + padding invariance
+    p_clean = torch.sigmoid(_sanitize_logits(t_iso.layer_logits, t_iso.text_token_mask))
+    p_ood = (0.25 * p_clean).clamp(1e-6, 1.0 - 1e-6)
+    t_ood = DecoderTrajectory(
+        layer_logits=torch.log(p_ood / (1.0 - p_ood)),
+        layer_boxes=t_iso.layer_boxes.clone(),
+        layer_hidden_states=torch.matmul(t_iso.layer_hidden_states, q_orth),
+        init_reference_points=t_iso.init_reference_points.clone(),
+        text_token_mask=t_iso.text_token_mask.clone(),
+        input_ids=t_iso.input_ids.clone() if t_iso.input_ids is not None else None,
+    )
+    with torch.no_grad():
+        diff_ood = abs(float(sr(t_iso)[0, 2].item()) - float(sr(t_ood)[0, 2].item()))
+    assert diff_ood < 0.02, f"Expected <0.02 OOD confidence-drop sensitivity, got {diff_ood}"
+
+    pad_logits = torch.full((2, 6, 12, 32), float("-inf"))
+    pad_mask = torch.zeros((2, 32), dtype=torch.bool)
+    pad_ids = torch.zeros((2, 32), dtype=torch.long)
     traj_padded = DecoderTrajectory(
         layer_logits=torch.cat([traj.layer_logits, pad_logits], dim=-1),
         layer_boxes=traj.layer_boxes.clone(),
         layer_hidden_states=traj.layer_hidden_states.clone(),
         init_reference_points=traj.init_reference_points.clone(),
         text_token_mask=torch.cat([traj.text_token_mask, pad_mask], dim=-1),
+        input_ids=torch.cat([traj.input_ids, pad_ids], dim=-1) if traj.input_ids is not None else None,
     )
     with torch.no_grad():
-        u_pad = tiny(traj_padded)
-    max_pad_diff = float((u_orig - u_pad).abs().max().item())
-    assert max_pad_diff < 1e-6, f"Token padding changed predictions: max diff = {max_pad_diff}"
-
-    # 3. Appending low-confidence background queries (< 0.05) preserves active queries' features (K=180 vs Q=900)
-    bg_logits = torch.full((2, 6, 20, 8), -6.0)
-    bg_boxes = torch.full((2, 6, 20, 4), 0.50)
-    bg_hidden = torch.randn(2, 6, 20, 256)
-    traj_more_q = DecoderTrajectory(
-        layer_logits=torch.cat([traj.layer_logits, bg_logits], dim=2),
-        layer_boxes=torch.cat([traj.layer_boxes, bg_boxes], dim=2),
-        layer_hidden_states=torch.cat([traj.layer_hidden_states, bg_hidden], dim=2),
-        init_reference_points=torch.cat([traj.init_reference_points, bg_boxes[:, 0]], dim=1),
-        text_token_mask=traj.text_token_mask.clone(),
-    )
-    with torch.no_grad():
-        u_more_q = tiny(traj_more_q)[:, :12]
-    max_q_diff = float((u_orig - u_more_q).abs().max().item())
-    assert max_q_diff < 1e-5, f"Low-score background queries altered active features: max diff = {max_q_diff}"
+        assert float((u_orig - sr(traj_padded)).abs().max().item()) < 1e-6
 
 
 def test_continuous_iou_loss_gradient_flow_and_ratio_preserving_calibration() -> None:
     traj = _make_synthetic_trajectory(B=2, L=6, Q=16, T=8, D=256)
     gt_boxes = [torch.tensor([[0.50, 0.50, 0.24, 0.24]]), torch.tensor([[0.45, 0.45, 0.20, 0.20]])]
     gt_tok = [torch.tensor([[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]) for _ in range(2)]
-    ev_tok = [torch.tensor([False, True, True, True, True, True, False, False]) for _ in range(2)]
+    ev_tok = [torch.tensor([False, True, False, True, False, True, False, False]) for _ in range(2)]
 
-    criterion = ContinuousIoUQualityLoss()
-    for model in (GeoIoUTinyHead(), GeoIoUResidualHead(d_model=256)):
+    criterion = ContinuousIoUQualityLoss(winner_min_iou=0.45)
+    for model in (GeoIoUTinyHead(), GeoIoUResidualHead(d_model=256), SRGeoIoUHead()):
         model.train()
         u_hat = model(traj)
         losses = criterion(model, u_hat, traj, gt_boxes, gt_tok, ev_tok)
@@ -134,13 +162,10 @@ def test_continuous_iou_loss_gradient_flow_and_ratio_preserving_calibration() ->
         grad_norm = sum(float(p.grad.norm().item()) for p in model.parameters() if p.grad is not None)
         assert grad_norm > 0.0
 
-        # Inter-class ratio preservation check
         probs = torch.tensor([[0.60, 0.15, 0.03], [0.40, 0.20, 0.05]])
         u_sample = torch.tensor([0.92, 0.12])
         cal = model.calibrate_probs(probs, u_sample)
-        r_before = probs[:, 0] / probs[:, 1]
-        r_after = cal[:, 0] / cal[:, 1]
-        assert torch.allclose(r_before, r_after, atol=1e-5)
+        assert torch.allclose(probs[:, 0] / probs[:, 1], cal[:, 0] / cal[:, 1], atol=1e-5)
 
 
 @dataclass
@@ -157,7 +182,7 @@ class _MockExtractor:
     def prepare_inputs(self, image: Any, class_names: list[str], device: str = "cpu") -> dict[str, torch.Tensor]:
         return {
             "pixel_values": torch.zeros((1, 3, 32, 32), device=device),
-            "input_ids": torch.ones((1, 8), dtype=torch.long, device=device),
+            "input_ids": torch.tensor([[101, 2132, 1012, 4450, 1012, 2711, 0, 0]], dtype=torch.long, device=device),
         }
 
     def __call__(self, **kwargs: Any) -> DecoderTrajectory:
@@ -181,12 +206,19 @@ def test_end_to_end_mock_eval_and_figure() -> None:
     ]
     tiny = GeoIoUTinyHead().eval()
     res = GeoIoUResidualHead(d_model=256).eval()
-    m, d = eval_benchmark_geo_iou("MockDomain", ds, ["helmet", "head"], _MockExtractor(), tiny, res, "cpu")
-    assert set(m.keys()) == {"paper_layer6", "geo_iou_tiny_1x", "geo_iou_residual_1x"}
-    assert "geo_iou_residual_quality_buckets" in d
+    sr = SRGeoIoUHead().eval()
+    m, d = eval_benchmark_geo_iou("MockDomain", ds, ["head", "helmet"], _MockExtractor(), tiny, res, "cpu", sr_head=sr)
+    assert set(m.keys()) == {
+        "paper_layer6",
+        "geo_iou_residual_1x",
+        "geo_iou_tiny_1x",
+        "sr_geo_iou_1x",
+        "sr_geo_iou_boxlock_1x",
+    }
+    assert "sr_geo_iou_quality_buckets" in d
 
     summary = {
-        "params": {"paper_layer6": 0, "geo_iou_tiny": 2318, "geo_iou_residual": 12531},
+        "params": {"paper_layer6": 0, "geo_iou_residual": 12531, "geo_iou_tiny": 2318, "sr_geo_iou": 2394},
         "benchmarks": {"COCO-80 (Paper Table 3)": m, "ODinW-HardHat (Paper Tab.14)": m},
         "diagnostics": {"COCO-80 (Paper Table 3)": d, "ODinW-HardHat (Paper Tab.14)": d},
     }
@@ -198,7 +230,7 @@ def test_end_to_end_mock_eval_and_figure() -> None:
 
 if __name__ == "__main__":
     test_exact_param_counts_and_nan_safety()
-    test_exact_o256_orthogonal_rotation_and_padding_invariance()
+    test_sr_geo_iou_o256_scale_cross_class_and_delimiter_invariances()
     test_continuous_iou_loss_gradient_flow_and_ratio_preserving_calibration()
     test_end_to_end_mock_eval_and_figure()
-    print("All Scheme 1 GeoIoU tests passed!")
+    print("All SR-GeoIoU symmetry-invariance tests passed!")

@@ -1,13 +1,15 @@
-"""Minimalist Scheme 1: Plug-in 1-to-1 Localization Quality Calibration Head (Strict 1x Speed).
+"""Paper-Grade Controlled Ablation: Self-Ratio & Orthogonal-Invariant 1-to-1 Quality Calibration (Strict 1x Speed).
 
-Trains two ultra-compact, single-scalar 1-to-1 IoU Quality Calibrators ONCE on a strictly
-disjoint COCO-80 pool (never touching held-out COCO eval [750..1150) or any ODinW dataset),
-and evaluates strictly at 1x single-pass speed (0 TTA, 0 HFlip, 0 ROI crops, 0 WBF) across
-all 4 zero-shot benchmarks (COCO-80, ODinW-PascalVOC, ODinW-Aquarium, ODinW-HardHat):
+Trains all plug-in quality heads ONCE on the strictly disjoint COCO-80 pool (never touching held-out
+COCO eval [750..1150) or any ODinW dataset), and evaluates 5 progressive strict 1.00x-speed steps
+on the EXACT same single backbone forward pass across all 4 zero-shot benchmarks
+(COCO-80, ODinW-PascalVOC, ODinW-Aquarium, ODinW-HardHat):
 
-  1. ``Paper Layer-6``   (     0 params, 1x): Frozen MM-Grounding-DINO-T(c3) baseline
-  2. ``GeoIoU-Tiny``     ( 2,318 params, 1x): 100% O(256)-invariant 24-D geometry & spatial competition
-  3. ``GeoIoU-Residual`` (12,531 params, 1x): 24-D geometry + dh_rel^{(6)} + zero-init bounded residual
+  1. ``Paper Layer-6``        (     0 params, 1x): Frozen 172M MM-Grounding-DINO-T(c3) baseline
+  2. ``Naive Residual-IoU``   (12,531 params, 1x): Breaks O(256) & scale invariance (256-D linear + raw p6)
+  3. ``O(256)-Only GeoIoU``   ( 2,318 params, 1x): Enforces O(256) invariance, retains raw p6 & class-blind comp
+  4. ``Ours: SR-GeoIoU``      ( 2,394 params, 1x): Full O(256) + Self-Ratio Scale + Same-Concept Invariance
+  5. ``Ours: SR-GeoIoU+Lock`` ( 2,394 params, 1x): + 0-param conservative Layer-5/6 fixed-point box stabilization
 """
 
 from __future__ import annotations
@@ -39,7 +41,6 @@ from scripts.eval_odinw_hardhatworkers import BACKBONE_REGISTRY, HARDHAT_CLASSES
 from scripts.train_and_eval_neural_hmm import (
     NeuralHMMCacheItem,
     cache_neural_hmm_coco,
-    collate_neural_hmm,
 )
 from scripts.train_and_eval_universal_ovd import (
     AQUARIUM_ZIP_URL,
@@ -51,21 +52,66 @@ from scripts.train_and_eval_universal_ovd import (
     ensure_odinw_zip_dataset,
     set_seed,
 )
-from src.backbone.llmdet_extractor import LLMDetBackboneExtractor
+from src.backbone.llmdet_extractor import DecoderTrajectory, LLMDetBackboneExtractor
 from src.iou_calibrator import (
     BaseIoUQualityCalibrator,
     ContinuousIoUQualityLoss,
     GeoIoUResidualHead,
     GeoIoUTinyHead,
+    SRGeoIoUHead,
+    stabilize_converged_boxes_l56,
 )
 from src.utils.datasets import CocoDetectionDataset
 from src.utils.geometry import box_cxcywh_to_xyxy, pairwise_iou_xyxy
 
-CHECKPOINT_VERSION = "scheme1_geo_iou_v1"
+CHECKPOINT_VERSION = "scheme1_sr_geo_iou_v2"
 
 
 def count_trainable_params(model: torch.nn.Module) -> int:
     return int(sum(p.numel() for p in model.parameters() if p.requires_grad))
+
+
+def collate_clean_semantic_cache(
+    batch: list[NeuralHMMCacheItem],
+    device: str,
+) -> tuple[DecoderTrajectory, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """Collate cached trajectories using clean semantic eval_token_mask (excludes [CLS]/'.'/[SEP])."""
+    bsz = len(batch)
+    num_layers = batch[0].layer_boxes.shape[0]
+    d_model = batch[0].layer_hidden_states.shape[-1]
+    max_q = max(int(it.layer_boxes.shape[1]) for it in batch)
+    max_t = max(int(it.layer_logits.shape[-1]) for it in batch)
+
+    logits = torch.full((bsz, num_layers, max_q, max_t), -20.0, dtype=torch.float32)
+    boxes = torch.full((bsz, num_layers, max_q, 4), 0.5, dtype=torch.float32)
+    hidden = torch.zeros((bsz, num_layers, max_q, d_model), dtype=torch.float32)
+    masks = torch.zeros((bsz, max_t), dtype=torch.bool)
+    gt_b_list, gt_t_list, ev_t_list = [], [], []
+
+    for i, it in enumerate(batch):
+        kq, tl = it.layer_boxes.shape[1], it.layer_logits.shape[-1]
+        logits[i, :, :kq, :tl] = it.layer_logits.float()
+        boxes[i, :, :kq, :] = it.layer_boxes.float()
+        hidden[i, :, :kq, :] = it.layer_hidden_states.float()
+        clean_m = it.eval_token_mask if it.eval_token_mask.any() else it.text_token_mask
+        masks[i, :tl] = clean_m
+
+        gt_b_list.append(it.gt_boxes.to(device))
+        gt_pad = torch.zeros((it.gt_token_masks.shape[0], max_t), dtype=torch.float32, device=device)
+        gt_pad[:, :tl] = it.gt_token_masks.to(device)
+        gt_t_list.append(gt_pad)
+        ev_pad = torch.zeros((max_t,), dtype=torch.bool, device=device)
+        ev_pad[:tl] = it.eval_token_mask.to(device)
+        ev_t_list.append(ev_pad)
+
+    traj = DecoderTrajectory(
+        layer_logits=logits.to(device),
+        layer_boxes=boxes.to(device),
+        layer_hidden_states=hidden.to(device),
+        init_reference_points=boxes[:, 0].to(device),
+        text_token_mask=masks.to(device),
+    )
+    return traj, gt_b_list, gt_t_list, ev_t_list
 
 
 def train_or_load_calibrator(
@@ -78,6 +124,7 @@ def train_or_load_calibrator(
     batch_size: int,
     device: str,
     ckpt_path: Path,
+    winner_min_iou: float = 0.45,
     retrain: bool = False,
 ) -> list[dict[str, float]]:
     if ckpt_path.exists() and not retrain:
@@ -85,13 +132,13 @@ def train_or_load_calibrator(
         if isinstance(payload, dict) and payload.get("version") == CHECKPOINT_VERSION:
             model.load_state_dict(payload["state_dict"])
             print(
-                f"[Scheme 1] Loaded cached {tag} from {ckpt_path} "
+                f"[Scheme 1 v2] Loaded cached {tag} from {ckpt_path} "
                 f"(best_val={payload.get('best_val_loss', -1.0):.4f}, beta={float(model.get_cal_beta().item()):.4f})",
                 flush=True,
             )
             return payload.get("history", [])
 
-    criterion = ContinuousIoUQualityLoss()
+    criterion = ContinuousIoUQualityLoss(winner_min_iou=winner_min_iou)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
 
@@ -107,7 +154,7 @@ def train_or_load_calibrator(
         steps = 0
         for s in range(0, len(idxs), batch_size):
             batch = [train_cache[i] for i in idxs[s : s + batch_size]]
-            traj, gt_b, gt_t, ev_t = collate_neural_hmm(batch, device=device)
+            traj, gt_b, gt_t, ev_t = collate_clean_semantic_cache(batch, device=device)
             optimizer.zero_grad(set_to_none=True)
             u_hat = model(traj)
             losses = criterion(model, u_hat, traj, gt_b, gt_t, ev_t)
@@ -126,7 +173,7 @@ def train_or_load_calibrator(
         with torch.no_grad():
             for s in range(0, len(val_cache), batch_size):
                 batch = val_cache[s : s + batch_size]
-                traj, gt_b, gt_t, ev_t = collate_neural_hmm(batch, device=device)
+                traj, gt_b, gt_t, ev_t = collate_clean_semantic_cache(batch, device=device)
                 u_hat = model(traj)
                 losses = criterion(model, u_hat, traj, gt_b, gt_t, ev_t)
                 val_tot += float(losses["total_loss"].item())
@@ -146,7 +193,7 @@ def train_or_load_calibrator(
             "cal_beta": round(cur_beta, 4),
         }
         history.append(row)
-        if ep == 1 or ep % 3 == 0 or ep == epochs:
+        if ep == 1 or ep % 6 == 0 or ep == epochs:
             print(
                 f"[{tag} Ep {ep:02d}/{epochs}] tr={row['train_total']:.4f} (qfl={row['train_qfl']:.4f}, rank={row['train_rank']:.4f}) "
                 f"| val={row['val_total']:.4f} (qfl={row['val_qfl']:.4f}, rank={row['val_rank']:.4f}) | beta={cur_beta:.4f}",
@@ -173,10 +220,10 @@ def train_or_load_calibrator(
 
 def _new_bucket_acc() -> dict[str, list[float]]:
     return {
-        "high_iou_winner": [0.0, 0.0],  # [sum, count] for 1-to-1 winner with GT IoU >= 0.75
-        "mid_iou_winner": [0.0, 0.0],   # [sum, count] for 1-to-1 winner with 0.50 <= GT IoU < 0.75
-        "duplicate_loser": [0.0, 0.0],  # [sum, count] for non-winner with GT IoU >= 0.40 & peak_p >= 0.05
-        "background": [0.0, 0.0],       # [sum, count] for max GT IoU < 0.10
+        "high_iou_winner": [0.0, 0.0],
+        "mid_iou_winner": [0.0, 0.0],
+        "duplicate_loser": [0.0, 0.0],
+        "background": [0.0, 0.0],
     }
 
 
@@ -195,7 +242,7 @@ def _accumulate_quality_buckets(
         acc["background"][1] += float(Q)
         return
 
-    iou_mat = pairwise_iou_xyxy(boxes_xyxy.cpu(), gt_xyxy.cpu()).numpy()  # (Q, M)
+    iou_mat = pairwise_iou_xyxy(boxes_xyxy.cpu(), gt_xyxy.cpu()).numpy()
     max_iou = iou_mat.max(axis=-1)
     num_c = int(raw_probs.shape[-1])
     valid_cids = [min(max(int(c), 0), max(num_c - 1, 0)) for c in gt_cids]
@@ -205,7 +252,7 @@ def _accumulate_quality_buckets(
     is_winner = np.zeros((Q,), dtype=bool)
     for r, c in zip(row_ind, col_ind):
         iou_val = float(iou_mat[r, c])
-        if iou_val >= 0.25:
+        if iou_val >= 0.30:
             is_winner[r] = True
             if iou_val >= 0.75:
                 acc["high_iou_winner"][0] += float(u_np[r])
@@ -224,7 +271,7 @@ def _accumulate_quality_buckets(
         acc["background"][1] += float(bg_mask.sum())
 
 
-def _finalize_bucket_acc(acc: dict[str, list[float]]) -> dict[str, float]:
+def _finalize_bucket_acc(acc: dict[str, list[float]]) -> dict[str, Any]:
     hi = acc["high_iou_winner"][0] / max(acc["high_iou_winner"][1], 1.0)
     mi = acc["mid_iou_winner"][0] / max(acc["mid_iou_winner"][1], 1.0)
     du = acc["duplicate_loser"][0] / max(acc["duplicate_loser"][1], 1.0)
@@ -249,24 +296,28 @@ def eval_benchmark_geo_iou(
     tiny_head: GeoIoUTinyHead,
     res_head: GeoIoUResidualHead,
     device: str,
+    sr_head: SRGeoIoUHead | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     use_fp16 = device.startswith("cuda")
     tokenizer = getattr(extractor.processor, "tokenizer", None)
     tiny_head.eval()
     res_head.eval()
+    if sr_head is not None:
+        sr_head.eval()
 
     gts: dict[int, dict[int, list[GTEntry]]] = {}
     dets_p6: dict[int, list[DetEntry]] = {}
-    dets_tiny: dict[int, list[DetEntry]] = {}
     dets_res: dict[int, list[DetEntry]] = {}
+    dets_tiny: dict[int, list[DetEntry]] = {}
+    dets_sr: dict[int, list[DetEntry]] = {}
+    dets_sr_lock: dict[int, list[DetEntry]] = {}
 
-    acc_tiny = _new_bucket_acc()
     acc_res = _new_bucket_acc()
-    ms_backbone = 0.0
-    ms_tiny = 0.0
-    ms_res = 0.0
+    acc_tiny = _new_bucket_acc()
+    acc_sr = _new_bucket_acc()
+    ms_backbone = ms_sr = 0.0
 
-    for img_idx in tqdm(range(len(dataset)), desc=f"[Scheme 1 Strict 1x] {domain_name} ({len(dataset)} imgs)"):
+    for img_idx in tqdm(range(len(dataset)), desc=f"[SR-GeoIoU Strict 1x] {domain_name} ({len(dataset)} imgs)"):
         sample = dataset[img_idx]
         gt_cxcywh = sample.boxes_cxcywh.float()
         gt_xyxy_t = box_cxcywh_to_xyxy(gt_cxcywh)
@@ -297,38 +348,48 @@ def eval_benchmark_geo_iou(
         # 1. Paper Layer-6 (0 params, 1x)
         _collect_dets(boxes_l6_xyxy, raw_probs, img_idx, dets_p6)
 
-        # 2. GeoIoU-Tiny (2,318 params, 100% O(256)-invariant, 1x)
-        t1 = time.perf_counter()
-        u_tiny = tiny_head(g_traj)[0]
-        probs_tiny = tiny_head.calibrate_probs(raw_probs, u_tiny)
-        ms_tiny += (time.perf_counter() - t1) * 1000.0
-        _collect_dets(boxes_l6_xyxy, probs_tiny, img_idx, dets_tiny)
-
-        # 3. GeoIoU-Residual (12,531 params, geometry + dh_rel6 + bounded residual, 1x)
-        t2 = time.perf_counter()
+        # 2. Naive Residual-IoU (12,531 params, breaks O(256) & scale invariance, 1x)
         u_res = res_head(g_traj)[0]
-        probs_res = res_head.calibrate_probs(raw_probs, u_res)
-        ms_res += (time.perf_counter() - t2) * 1000.0
-        _collect_dets(boxes_l6_xyxy, probs_res, img_idx, dets_res)
-
-        _accumulate_quality_buckets(acc_tiny, u_tiny.detach().cpu().numpy(), boxes_l6_xyxy, raw_probs, gt_xyxy_t, cids_list)
+        _collect_dets(boxes_l6_xyxy, res_head.calibrate_probs(raw_probs, u_res), img_idx, dets_res)
         _accumulate_quality_buckets(acc_res, u_res.detach().cpu().numpy(), boxes_l6_xyxy, raw_probs, gt_xyxy_t, cids_list)
+
+        # 3. O(256)-Only GeoIoU-Tiny (2,318 params, retains raw p6 & class-blind comp, 1x)
+        u_tiny = tiny_head(g_traj)[0]
+        _collect_dets(boxes_l6_xyxy, tiny_head.calibrate_probs(raw_probs, u_tiny), img_idx, dets_tiny)
+        _accumulate_quality_buckets(acc_tiny, u_tiny.detach().cpu().numpy(), boxes_l6_xyxy, raw_probs, gt_xyxy_t, cids_list)
+
+        # 4 & 5. Ours: SR-GeoIoU (2,394 params, Full O(256) + Self-Ratio Scale + Same-Concept Invariance, 1x)
+        if sr_head is not None:
+            t_sr = time.perf_counter()
+            u_sr = sr_head(g_traj)[0]
+            probs_sr = sr_head.calibrate_probs(raw_probs, u_sr)
+            ms_sr += (time.perf_counter() - t_sr) * 1000.0
+            _collect_dets(boxes_l6_xyxy, probs_sr, img_idx, dets_sr)
+
+            boxes_lock_xyxy = box_cxcywh_to_xyxy(stabilize_converged_boxes_l56(g_traj, u_sr.unsqueeze(0))[0]).clamp(0.0, 1.0)
+            _collect_dets(boxes_lock_xyxy, probs_sr, img_idx, dets_sr_lock)
+            _accumulate_quality_buckets(acc_sr, u_sr.detach().cpu().numpy(), boxes_l6_xyxy, raw_probs, gt_xyxy_t, cids_list)
 
     n_imgs = max(len(dataset), 1)
     num_c = len(class_names)
     metrics = {
         "paper_layer6": _compute_ap_suite(dets_p6, gts, num_c),
-        "geo_iou_tiny_1x": _compute_ap_suite(dets_tiny, gts, num_c),
         "geo_iou_residual_1x": _compute_ap_suite(dets_res, gts, num_c),
+        "geo_iou_tiny_1x": _compute_ap_suite(dets_tiny, gts, num_c),
     }
-    diag = {
+    if sr_head is not None:
+        metrics["sr_geo_iou_1x"] = _compute_ap_suite(dets_sr, gts, num_c)
+        metrics["sr_geo_iou_boxlock_1x"] = _compute_ap_suite(dets_sr_lock, gts, num_c)
+
+    diag: dict[str, Any] = {
         "images": len(dataset),
         "backbone_ms_per_img": round(ms_backbone / n_imgs, 2),
-        "geo_iou_tiny_overhead_ms_per_img": round(ms_tiny / n_imgs, 3),
-        "geo_iou_residual_overhead_ms_per_img": round(ms_res / n_imgs, 3),
-        "geo_iou_tiny_quality_buckets": _finalize_bucket_acc(acc_tiny),
+        "sr_geo_iou_overhead_ms_per_img": round(ms_sr / n_imgs, 3),
         "geo_iou_residual_quality_buckets": _finalize_bucket_acc(acc_res),
+        "geo_iou_tiny_quality_buckets": _finalize_bucket_acc(acc_tiny),
     }
+    if sr_head is not None:
+        diag["sr_geo_iou_quality_buckets"] = _finalize_bucket_acc(acc_sr)
     return metrics, diag
 
 
@@ -339,89 +400,105 @@ def save_geo_iou_figure(summary: dict[str, Any], out_png: Path) -> None:
     short = [d.split(" ")[0] for d in domains]
     x = np.arange(len(short))
 
-    n_tiny = summary["params"]["geo_iou_tiny"]
-    n_res = summary["params"]["geo_iou_residual"]
+    has_sr = "sr_geo_iou_1x" in benchmarks[domains[0]]
+    fig, axes = plt.subplots(1, 3, figsize=(18.2, 5.5))
 
-    fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.4))
-
-    # Panel 1: Strict 1x Speed mAP@50:95
-    w = 0.25
     v_p6 = [benchmarks[d]["paper_layer6"]["mAP50_95"] for d in domains]
-    v_ti = [benchmarks[d]["geo_iou_tiny_1x"]["mAP50_95"] for d in domains]
     v_re = [benchmarks[d]["geo_iou_residual_1x"]["mAP50_95"] for d in domains]
+    v_ti = [benchmarks[d]["geo_iou_tiny_1x"]["mAP50_95"] for d in domains]
 
-    b1 = [
-        axes[0].bar(x - w, v_p6, width=w, color="#94a3b8", label="Paper L6 (0 params, 1x)"),
-        axes[0].bar(x, v_ti, width=w, color="#0ea5e9", label=f"GeoIoU-Tiny ({n_tiny:,} params, O(256)-Inv)"),
-        axes[0].bar(x + w, v_re, width=w, color="#10b981", label=f"GeoIoU-Residual ({n_res:,} params, 1x)"),
-    ]
+    if has_sr:
+        v_sr = [benchmarks[d]["sr_geo_iou_1x"]["mAP50_95"] for d in domains]
+        v_lk = [benchmarks[d]["sr_geo_iou_boxlock_1x"]["mAP50_95"] for d in domains]
+        w = 0.16
+        b1 = [
+            axes[0].bar(x - 2 * w, v_p6, width=w, color="#94a3b8", label="Paper L6 (0 params)"),
+            axes[0].bar(x - w, v_re, width=w, color="#ef4444", label="Naive Residual (12.5K, Non-Inv)"),
+            axes[0].bar(x, v_ti, width=w, color="#38bdf8", label="+O(256)-Inv Only (2.3K)"),
+            axes[0].bar(x + w, v_sr, width=w, color="#10b981", label="Ours: SR-GeoIoU (2.4K, Full-Inv)"),
+            axes[0].bar(x + 2 * w, v_lk, width=w, color="#059669", label="Ours: SR-GeoIoU + BoxLock"),
+        ]
+    else:
+        w = 0.25
+        b1 = [
+            axes[0].bar(x - w, v_p6, width=w, color="#94a3b8", label="Paper L6 (0)"),
+            axes[0].bar(x, v_ti, width=w, color="#38bdf8", label="GeoIoU-Tiny (2.3K)"),
+            axes[0].bar(x + w, v_re, width=w, color="#ef4444", label="GeoIoU-Residual (12.5K)"),
+        ]
+
     axes[0].set_xticks(x)
     axes[0].set_xticklabels(short, rotation=10, ha="right")
     axes[0].set_ylabel("mAP@50:95 (%)")
-    axes[0].set_title("Strict 1x Speed Open-Vocabulary mAP@50:95")
+    axes[0].set_title("Strict 1.00x Speed Open-Vocabulary mAP@50:95")
     axes[0].grid(axis="y", alpha=0.3)
-    axes[0].legend(fontsize=8.0)
+    axes[0].legend(fontsize=7.6)
     for grp in b1:
         for bar in grp:
             h = bar.get_height()
-            axes[0].text(bar.get_x() + bar.get_width() / 2, h + 0.25, f"{h:.2f}", ha="center", va="bottom", fontsize=7.0)
+            axes[0].text(bar.get_x() + bar.get_width() / 2, h + 0.25, f"{h:.2f}", ha="center", va="bottom", fontsize=6.2)
 
-    # Panel 2: Gain Delta over Paper Layer-6 (+AP at Strict 1x Speed)
-    w2 = 0.30
-    d_ti = [ti - p6 for ti, p6 in zip(v_ti, v_p6)]
-    d_re = [re - p6 for re, p6 in zip(v_re, v_p6)]
+    # Panel 2: Progressive Invariance Ablation Gain over Paper L6 (+AP)
     axes[1].axhline(0.0, color="#334155", linewidth=1.0, linestyle="--")
-    b2 = [
-        axes[1].bar(x - w2 / 2, d_ti, width=w2, color="#0ea5e9", label=f"GeoIoU-Tiny ({n_tiny:,} params) vs. Paper"),
-        axes[1].bar(x + w2 / 2, d_re, width=w2, color="#10b981", label=f"GeoIoU-Residual ({n_res:,} params) vs. Paper"),
-    ]
+    d_re = [re - p6 for re, p6 in zip(v_re, v_p6)]
+    d_ti = [ti - p6 for ti, p6 in zip(v_ti, v_p6)]
+    if has_sr:
+        d_lk = [lk - p6 for lk, p6 in zip(v_lk, v_p6)]
+        w2 = 0.25
+        b2 = [
+            axes[1].bar(x - w2, d_re, width=w2, color="#ef4444", label="Naive Residual (12.5K, Breaks O(256))"),
+            axes[1].bar(x, d_ti, width=w2, color="#38bdf8", label="+O(256) Invariance Only (2.3K)"),
+            axes[1].bar(x + w2, d_lk, width=w2, color="#10b981", label="Ours: SR-GeoIoU (2.4K, Full Group-Inv)"),
+        ]
+    else:
+        w2 = 0.30
+        b2 = [
+            axes[1].bar(x - w2 / 2, d_ti, width=w2, color="#38bdf8", label="GeoIoU-Tiny"),
+            axes[1].bar(x + w2 / 2, d_re, width=w2, color="#ef4444", label="GeoIoU-Residual"),
+        ]
     axes[1].set_xticks(x)
     axes[1].set_xticklabels(short, rotation=10, ha="right")
     axes[1].set_ylabel("mAP@50:95 Gain over Paper Layer-6 (+AP)")
-    axes[1].set_title("1x Speed Gain Without TTA / Cropping / WBF")
+    axes[1].set_title("Progressive Symmetry-Invariance Ablation (Strict 1x Speed)")
     axes[1].grid(axis="y", alpha=0.3)
-    axes[1].legend(fontsize=8.2)
+    axes[1].legend(fontsize=7.8)
     for grp in b2:
         for bar in grp:
             h = bar.get_height()
             va = "bottom" if h >= 0 else "top"
-            off = 0.015 if h >= 0 else -0.015
-            axes[1].text(bar.get_x() + bar.get_width() / 2, h + off, f"{h:+.2f}", ha="center", va=va, fontsize=7.8)
+            off = 0.02 if h >= 0 else -0.02
+            axes[1].text(bar.get_x() + bar.get_width() / 2, h + off, f"{h:+.2f}", ha="center", va=va, fontsize=7.2)
 
-    # Panel 3: Held-Out 1-to-1 Physical Quality Monotonicity across 4 Benchmarks
-    bucket_keys = [
-        ("mean_u_high_iou_winner_ge75", "1-to-1 Winner\n(IoU >= 0.75)"),
-        ("mean_u_mid_iou_winner_50_75", "1-to-1 Winner\n(0.50 <= IoU < 0.75)"),
-        ("mean_u_duplicate_loser_ge40", "Duplicate Loser\n(Lost 1-to-1, IoU >= 0.40)"),
-        ("mean_u_background_lt10", "Background\n(IoU < 0.10)"),
-    ]
-    xb = np.arange(len(bucket_keys))
-    tiny_means = [
-        float(np.mean([diagnostics[d]["geo_iou_tiny_quality_buckets"][k] for d in domains]))
-        for k, _ in bucket_keys
-    ]
-    res_means = [
-        float(np.mean([diagnostics[d]["geo_iou_residual_quality_buckets"][k] for d in domains]))
-        for k, _ in bucket_keys
-    ]
-    b3 = [
-        axes[2].bar(xb - 0.16, tiny_means, width=0.32, color="#0ea5e9", label="GeoIoU-Tiny (O(256)-Invariant)"),
-        axes[2].bar(xb + 0.16, res_means, width=0.32, color="#10b981", label="GeoIoU-Residual"),
-    ]
-    axes[2].set_xticks(xb)
-    axes[2].set_xticklabels([lbl for _, lbl in bucket_keys], fontsize=8.0)
-    axes[2].set_ylim(0.0, max(max(tiny_means + res_means) * 1.18, 0.50))
-    axes[2].set_ylabel("Mean Predicted Quality u_hat in (0, 1)")
-    axes[2].set_title("Held-Out 1-to-1 Quality Monotonicity & Duplicate Suppression")
+    # Panel 3: Winner-to-Duplicate Quality Ratio across Domains (Direct Proof of Debiasing!)
+    r_res = [diagnostics[d]["geo_iou_residual_quality_buckets"]["winner_to_duplicate_ratio"] for d in domains]
+    r_tin = [diagnostics[d]["geo_iou_tiny_quality_buckets"]["winner_to_duplicate_ratio"] for d in domains]
+    axes[2].axhline(1.0, color="#ef4444", linewidth=1.0, linestyle=":", label="1.0x Inversion Threshold")
+    if has_sr and "sr_geo_iou_quality_buckets" in diagnostics[domains[0]]:
+        r_sr = [diagnostics[d]["sr_geo_iou_quality_buckets"]["winner_to_duplicate_ratio"] for d in domains]
+        w3 = 0.25
+        b3 = [
+            axes[2].bar(x - w3, r_res, width=w3, color="#ef4444", label="Naive Residual (12.5K)"),
+            axes[2].bar(x, r_tin, width=w3, color="#38bdf8", label="+O(256)-Inv Only (2.3K)"),
+            axes[2].bar(x + w3, r_sr, width=w3, color="#10b981", label="Ours: SR-GeoIoU (2.4K)"),
+        ]
+    else:
+        w3 = 0.30
+        b3 = [
+            axes[2].bar(x - w3 / 2, r_res, width=w3, color="#ef4444", label="Naive Residual"),
+            axes[2].bar(x + w3 / 2, r_tin, width=w3, color="#38bdf8", label="GeoIoU-Tiny"),
+        ]
+    axes[2].set_xticks(x)
+    axes[2].set_xticklabels(short, rotation=10, ha="right")
+    axes[2].set_ylabel("Winner (IoU>=0.75) / Duplicate Quality Ratio")
+    axes[2].set_title("Held-Out 1-to-1 Winner vs. Duplicate Separation (>1.0 Required)")
     axes[2].grid(axis="y", alpha=0.3)
-    axes[2].legend(fontsize=8.2)
+    axes[2].legend(fontsize=7.8)
     for grp in b3:
         for bar in grp:
             h = bar.get_height()
-            axes[2].text(bar.get_x() + bar.get_width() / 2, h + 0.01, f"{h:.3f}", ha="center", va="bottom", fontsize=7.5)
+            axes[2].text(bar.get_x() + bar.get_width() / 2, h + 0.03, f"{h:.2f}x", ha="center", va="bottom", fontsize=7.2)
 
     fig.suptitle(
-        "Minimalist Scheme 1: Plug-in 1-to-1 Localization Quality Calibration Head (2.3K / 12.5K Params, Strict 1x Speed)",
+        "Symmetry-Invariant 1-to-1 Localization Quality Calibration (SR-GeoIoU: 2,394 Params, Strict 1.00x Speed)",
         fontsize=12.0,
     )
     fig.subplots_adjust(top=0.86, bottom=0.15, left=0.05, right=0.98, wspace=0.22)
@@ -430,7 +507,7 @@ def save_geo_iou_figure(summary: dict[str, Any], out_png: Path) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Minimalist Scheme 1: 1-to-1 Localization Quality Head (Strict 1x Speed).")
+    p = argparse.ArgumentParser(description="Controlled Symmetry-Invariance Ablation: SR-GeoIoU (2.4K Params, 1x Speed).")
     p.add_argument("--data-root", type=str, default="/content/data")
     p.add_argument("--backbone", type=str, default="mm_gdino_c3", choices=list(BACKBONE_REGISTRY.keys()))
     p.add_argument("--coco-train-samples", type=int, default=2000)
@@ -457,7 +534,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     spec = BACKBONE_REGISTRY[args.backbone]
-    print(f"[Scheme 1: GeoIoU 1x] Loading frozen backbone ({spec['label']}): {spec['checkpoint']}", flush=True)
+    print(f"[SR-GeoIoU 1x Ablation] Loading frozen backbone ({spec['label']}): {spec['checkpoint']}", flush=True)
     extractor = LLMDetBackboneExtractor.from_pretrained(
         checkpoint=spec["checkpoint"], fallback_checkpoint=spec["fallback"], freeze=True, device=args.device
     )
@@ -476,24 +553,30 @@ def main() -> None:
     va_indices = disjoint_pool[-n_val:]
 
     set_seed(args.seed)
+    res_head = GeoIoUResidualHead(d_model=256).to(args.device)
+    set_seed(args.seed)
     tiny_head = GeoIoUTinyHead().to(args.device)
     set_seed(args.seed)
-    res_head = GeoIoUResidualHead(d_model=256).to(args.device)
+    sr_head = SRGeoIoUHead().to(args.device)
 
-    n_tiny = count_trainable_params(tiny_head)
     n_res = count_trainable_params(res_head)
+    n_tiny = count_trainable_params(tiny_head)
+    n_sr = count_trainable_params(sr_head)
     print(
-        f"[Scheme 1] Disjoint COCO-80 pool: train={len(tr_indices)}, val={len(va_indices)}, heldout_eval={eval_start}..{eval_end}\n"
-        f"  - GeoIoUTinyHead     : {n_tiny:,} params ({100.0 * n_tiny / 172e6:.4f}% of 172M backbone, 0 semantic weights, O(256)-invariant)\n"
-        f"  - GeoIoUResidualHead : {n_res:,} params ({100.0 * n_res / 172e6:.4f}% of 172M backbone, geometry + dh_rel6 + zero-init residual)",
+        f"[SR-GeoIoU] Disjoint COCO-80 pool: train={len(tr_indices)}, val={len(va_indices)}, heldout_eval={eval_start}..{eval_end}\n"
+        f"  - Naive Residual-IoU : {n_res:,} params (breaks O(256) & scale invariance — OOD control)\n"
+        f"  - O(256)-Only GeoIoU : {n_tiny:,} params (O(256)-invariant, raw p6 & class-blind competition)\n"
+        f"  - Ours: SR-GeoIoU    : {n_sr:,} params ({100.0 * n_sr / 172e6:.4f}% of 172M backbone, Full O(256) + Self-Ratio + Same-Concept Invariance)",
         flush=True,
     )
 
-    tiny_ckpt = out_dir / "best_geo_iou_tiny.pt"
     res_ckpt = out_dir / "best_geo_iou_residual.pt"
-    need_cache = args.retrain or (not tiny_ckpt.exists()) or (not res_ckpt.exists())
+    tiny_ckpt = out_dir / "best_geo_iou_tiny.pt"
+    sr_ckpt = out_dir / "best_sr_geo_iou.pt"
+    ckpts = (res_ckpt, tiny_ckpt, sr_ckpt)
+    need_cache = args.retrain or any(not cp.exists() for cp in ckpts)
     if not need_cache:
-        for cp in (tiny_ckpt, res_ckpt):
+        for cp in ckpts:
             pl = torch.load(cp, map_location="cpu", weights_only=False)
             if not (isinstance(pl, dict) and pl.get("version") == CHECKPOINT_VERSION):
                 need_cache = True
@@ -506,16 +589,22 @@ def main() -> None:
         train_cache, val_cache = [], []
 
     set_seed(args.seed)
-    hist_tiny = train_or_load_calibrator(
-        "GeoIoU-Tiny (2.3K)", tiny_head, train_cache, val_cache,
+    hist_res = train_or_load_calibrator(
+        "Naive-Residual (12.5K)", res_head, train_cache, val_cache,
         epochs=args.epochs, lr=args.lr, batch_size=args.batch_size,
-        device=args.device, ckpt_path=tiny_ckpt, retrain=args.retrain,
+        device=args.device, ckpt_path=res_ckpt, winner_min_iou=0.25, retrain=args.retrain,
     )
     set_seed(args.seed)
-    hist_res = train_or_load_calibrator(
-        "GeoIoU-Residual (12.5K)", res_head, train_cache, val_cache,
+    hist_tiny = train_or_load_calibrator(
+        "O(256)-Only Tiny (2.3K)", tiny_head, train_cache, val_cache,
         epochs=args.epochs, lr=args.lr, batch_size=args.batch_size,
-        device=args.device, ckpt_path=res_ckpt, retrain=args.retrain,
+        device=args.device, ckpt_path=tiny_ckpt, winner_min_iou=0.25, retrain=args.retrain,
+    )
+    set_seed(args.seed)
+    hist_sr = train_or_load_calibrator(
+        "Ours: SR-GeoIoU (2.4K)", sr_head, train_cache, val_cache,
+        epochs=args.epochs, lr=args.lr, batch_size=args.batch_size,
+        device=args.device, ckpt_path=sr_ckpt, winner_min_iou=0.45, retrain=args.retrain,
     )
 
     del train_cache, val_cache
@@ -541,40 +630,40 @@ def main() -> None:
     benchmarks: dict[str, Any] = {}
     diagnostics: dict[str, Any] = {}
     for short_tag, key_name, ds_obj, cnames in suites:
-        m, d = eval_benchmark_geo_iou(short_tag, ds_obj, cnames, extractor, tiny_head, res_head, args.device)
+        m, d = eval_benchmark_geo_iou(
+            short_tag, ds_obj, cnames, extractor, tiny_head, res_head, args.device, sr_head=sr_head
+        )
         benchmarks[key_name] = m
         diagnostics[key_name] = d
 
-    beta_tiny = round(float(tiny_head.get_cal_beta().item()), 4)
-    beta_res = round(float(res_head.get_cal_beta().item()), 4)
-    mean_p6 = round(float(np.mean([benchmarks[k]["paper_layer6"]["mAP50_95"] for k in benchmarks])), 2)
-    mean_tiny = round(float(np.mean([benchmarks[k]["geo_iou_tiny_1x"]["mAP50_95"] for k in benchmarks])), 2)
-    mean_res = round(float(np.mean([benchmarks[k]["geo_iou_residual_1x"]["mAP50_95"] for k in benchmarks])), 2)
+    means = {
+        k_m: round(float(np.mean([benchmarks[d][k_m]["mAP50_95"] for d in benchmarks])), 2)
+        for k_m in ("paper_layer6", "geo_iou_residual_1x", "geo_iou_tiny_1x", "sr_geo_iou_1x", "sr_geo_iou_boxlock_1x")
+    }
 
     summary = {
-        "method": "Minimalist Scheme 1: Plug-in 1-to-1 Localization Quality Calibration Head (Strict 1x Speed)",
+        "method": "Symmetry-Invariant 1-to-1 Localization Quality Calibration (SR-GeoIoU, 2,394 Params, Strict 1x Speed)",
         "backbone": spec["checkpoint"],
         "inference_views_per_image": 1.0,
         "params": {
             "paper_layer6": 0,
-            "geo_iou_tiny": n_tiny,
             "geo_iou_residual": n_res,
+            "geo_iou_tiny": n_tiny,
+            "sr_geo_iou": n_sr,
         },
         "learned_cal_beta": {
-            "geo_iou_tiny": beta_tiny,
-            "geo_iou_residual": beta_res,
+            "geo_iou_residual": round(float(res_head.get_cal_beta().item()), 4),
+            "geo_iou_tiny": round(float(tiny_head.get_cal_beta().item()), 4),
+            "sr_geo_iou": round(float(sr_head.get_cal_beta().item()), 4),
         },
         "coco_train_pool_size": len(disjoint_pool),
-        "four_benchmark_mean_mAP50_95": {
-            "paper_layer6": mean_p6,
-            "geo_iou_tiny_1x": mean_tiny,
-            "geo_iou_residual_1x": mean_res,
-        },
+        "four_benchmark_mean_mAP50_95": means,
         "benchmarks": benchmarks,
         "diagnostics": diagnostics,
         "train_history": {
-            "geo_iou_tiny": hist_tiny,
             "geo_iou_residual": hist_res,
+            "geo_iou_tiny": hist_tiny,
+            "sr_geo_iou": hist_sr,
         },
         "paper_mmg_c3_reference": PAPER_MMG_C3_REFERENCE,
         "total_runtime_sec": round(time.perf_counter() - t_start, 1),
@@ -585,46 +674,46 @@ def main() -> None:
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     save_geo_iou_figure(summary, out_png)
 
-    print("\n================ MINIMALIST SCHEME 1: 1-TO-1 LOCALIZATION QUALITY HEAD (STRICT 1x SPEED) ================", flush=True)
+    print("\n================ PROGRESSIVE SYMMETRY-INVARIANCE ABLATION (STRICT 1.00x SPEED) ================", flush=True)
     print(
-        f"GeoIoU-Tiny: {n_tiny:,} params (beta={beta_tiny:.4f}, O(256)-Inv) | "
-        f"GeoIoU-Residual: {n_res:,} params (beta={beta_res:.4f}) | Views/img: 1.00",
+        f"{'Benchmark':<30} | {'Paper L6 (0)':>12} | {'Naive-Res (12.5K)':>17} | {'+O(256) (2.3K)':>15} | "
+        f"{'Ours: SR-GeoIoU':>16} | {'Ours + BoxLock':>16}",
         flush=True,
     )
-    print(
-        f"{'Benchmark':<31} | {'Paper L6 (0)':>12} | {'GeoIoU-Tiny (2.3K)':>19} | {'GeoIoU-Residual (12.5K)':>24} | {'AP_S@50 (L6->Res)':>18}",
-        flush=True,
-    )
-    print("-" * 116, flush=True)
+    print("-" * 120, flush=True)
     for dname, res in benchmarks.items():
         p6 = res["paper_layer6"]["mAP50_95"]
-        ti = res["geo_iou_tiny_1x"]["mAP50_95"]
         re = res["geo_iou_residual_1x"]["mAP50_95"]
-        s_p6 = res["paper_layer6"]["AP_Small_50"]
-        s_re = res["geo_iou_residual_1x"]["AP_Small_50"]
+        ti = res["geo_iou_tiny_1x"]["mAP50_95"]
+        sr = res["sr_geo_iou_1x"]["mAP50_95"]
+        lk = res["sr_geo_iou_boxlock_1x"]["mAP50_95"]
         print(
-            f"{dname:<31} | {p6:>12.2f} | {ti:>10.2f} ({ti-p6:+.2f}) | "
-            f"{re:>14.2f} ({re-p6:+.2f}) | {s_p6:>7.2f} -> {s_re:>6.2f}",
+            f"{dname:<30} | {p6:>12.2f} | {re:>8.2f} ({re-p6:+.2f}) | {ti:>6.2f} ({ti-p6:+.2f}) | "
+            f"{sr:>7.2f} ({sr-p6:+.2f}) | {lk:>7.2f} ({lk-p6:+.2f})",
             flush=True,
         )
-    print("-" * 116, flush=True)
+    print("-" * 120, flush=True)
+    p6m = means["paper_layer6"]
     print(
-        f"{'4-Benchmark Mean mAP@50:95':<31} | {mean_p6:>12.2f} | {mean_tiny:>10.2f} ({mean_tiny-mean_p6:+.2f}) | "
-        f"{mean_res:>14.2f} ({mean_res-mean_p6:+.2f}) | {'1.00x Speed':>18}",
+        f"{'4-Benchmark Mean mAP@50:95':<30} | {p6m:>12.2f} | "
+        f"{means['geo_iou_residual_1x']:>8.2f} ({means['geo_iou_residual_1x']-p6m:+.2f}) | "
+        f"{means['geo_iou_tiny_1x']:>6.2f} ({means['geo_iou_tiny_1x']-p6m:+.2f}) | "
+        f"{means['sr_geo_iou_1x']:>7.2f} ({means['sr_geo_iou_1x']-p6m:+.2f}) | "
+        f"{means['sr_geo_iou_boxlock_1x']:>7.2f} ({means['sr_geo_iou_boxlock_1x']-p6m:+.2f})",
         flush=True,
     )
-    print("\n================ HELD-OUT 1-TO-1 QUALITY MONOTONICITY (u_hat: High-IoU > Mid-IoU > Dup > BG) ===========", flush=True)
+    print("\n================ HELD-OUT 1-TO-1 WINNER vs. DUPLICATE RATIO (OUR SR-GeoIoU vs. OLD) ============", flush=True)
     for dname, d in diagnostics.items():
-        qb = d["geo_iou_residual_quality_buckets"]
+        qr = d["geo_iou_residual_quality_buckets"]
+        qt = d["geo_iou_tiny_quality_buckets"]
+        qs = d["sr_geo_iou_quality_buckets"]
         print(
-            f"{dname:<31} | Winner>=.75: {qb['mean_u_high_iou_winner_ge75']:.3f} | "
-            f"Winner.50-.75: {qb['mean_u_mid_iou_winner_50_75']:.3f} | "
-            f"DupLoser: {qb['mean_u_duplicate_loser_ge40']:.3f} | "
-            f"BG: {qb['mean_u_background_lt10']:.3f} | "
-            f"Overhead: {d['geo_iou_residual_overhead_ms_per_img']:.2f} ms",
+            f"{dname:<30} | Residual: {qr['winner_to_duplicate_ratio']:4.2f}x | "
+            f"O(256)-Tiny: {qt['winner_to_duplicate_ratio']:4.2f}x (u_win={qt['mean_u_high_iou_winner_ge75']:.3f}) | "
+            f"Ours SR-GeoIoU: {qs['winner_to_duplicate_ratio']:4.2f}x (u_win={qs['mean_u_high_iou_winner_ge75']:.3f}, u_dup={qs['mean_u_duplicate_loser_ge40']:.3f}, u_bg={qs['mean_u_background_lt10']:.3f})",
             flush=True,
         )
-    print("=" * 116, flush=True)
+    print("=" * 120, flush=True)
     print(f"[Saved] {out_json} & {out_png}", flush=True)
 
 

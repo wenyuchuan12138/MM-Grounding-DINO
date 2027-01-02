@@ -17,7 +17,11 @@ Provides two ultra-compact, parameter-efficient variants:
      observables (mathematically invariant to any orthogonal rotation R in O(256) of hidden states!).
   2. ``GeoIoUResidualHead`` (12,531 params = 0.0073% of backbone):
      Adds magnitude-preserving final-step relative velocity ``dh_rel^{(6)}`` and a zero-initialized
-     bounded objectness residual ``0.5 * tanh(...)`` on top of ``GeoIoUTinyHead``.
+     bounded objectness residual ``0.5 * tanh(...)`` (ablation control showing O(256) basis sensitivity).
+  3. ``SRGeoIoUHead`` (2,394 params = 0.0014% of backbone, Ours):
+     Enforces BOTH exact ``O(256)`` orthogonal rotation invariance AND self-ratio multiplicative
+     confidence scale invariance + delimiter-clean same-concept spatial competition + bounded
+     per-channel coordinates (eliminating cross-feature LayerNorm small-object distortion).
 """
 
 from __future__ import annotations
@@ -277,6 +281,266 @@ class GeoIoUResidualHead(BaseIoUQualityCalibrator):
         return torch.sigmoid(g_logit + h_res)
 
 
+def _clean_semantic_token_mask(traj: DecoderTrajectory, T: int, B: int, device: torch.device) -> torch.Tensor:
+    """Build clean semantic token mask (B, T) excluding padding AND BERT structural delimiters [CLS]/'.'/[SEP]."""
+    if traj.text_token_mask is not None:
+        tm = traj.text_token_mask.bool()
+        if tm.ndim == 1:
+            tm = tm.unsqueeze(0).expand(B, -1)
+    else:
+        tm = torch.ones((B, T), dtype=torch.bool, device=device)
+
+    if traj.input_ids is not None:
+        ids = traj.input_ids
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0).expand(B, -1)
+        if ids.shape[-1] < T:
+            pad_ids = torch.zeros((ids.shape[0], T - ids.shape[-1]), dtype=ids.dtype, device=ids.device)
+            ids = torch.cat([ids, pad_ids], dim=-1)
+        elif ids.shape[-1] > T:
+            ids = ids[:, :T]
+        not_delim = (ids != 0) & (ids != 101) & (ids != 102) & (ids != 1012)
+        cand = tm & not_delim.to(device=device)
+        has_any = cand.any(dim=-1, keepdim=True)
+        tm = torch.where(has_any, cand, tm)
+    return tm
+
+
+def extract_self_ratio_26d(
+    traj: DecoderTrajectory,
+    sigma_grid: float = 0.012,
+    top_k_competitors: int = 100,
+    bg_noise_floor: float = 0.035,
+) -> torch.Tensor:
+    """Extract 26-D O(256)-Invariant, Self-Ratio Scale-Debiased & Same-Concept Competition Observables.
+
+    Eliminates all four failure modes of naive plug-in OVD quality heads:
+      1. Zero 256-D linear projections -> exact O(256) orthogonal basis rotation invariance.
+      2. Self-ratio trajectory normalization p^{(l)} / (p^{(6)} + tau_bg) -> eliminates COCO raw
+         confidence magnitude shortcut without absent-class image-peak false promotion.
+      3. Delimiter-clean ([CLS]/'.'/[SEP] masked) & non-adjacent inter-class sharpness + Bhattacharyya
+         same-concept spatial competition -> 'person'/'helmet' never suppresses co-occurring 'head',
+         and multi-subword phrases ('dining table') are never penalized as ambiguous.
+      4. Dimensionless bounded coordinates [-1, 1] -> replaces cross-feature LayerNorm(F) so small
+         object log_area (-6.5) never divides all other physical channels by 3.5x.
+    """
+    if traj.layer_hidden_states is None:
+        raise ValueError("DecoderTrajectory requires layer_hidden_states (B, L, Q, D).")
+
+    boxes = traj.layer_boxes.float().clamp(1e-4, 1.0 - 1e-4)
+    hidden = traj.layer_hidden_states.float()
+    logits = _sanitize_logits(traj.layer_logits, traj.text_token_mask)
+    B, L, Q, T = logits.shape
+    device = boxes.device
+
+    tm = _clean_semantic_token_mask(traj, T=T, B=B, device=device)
+    probs = torch.sigmoid(logits).masked_fill(~tm[:, None, None, :], 0.0)
+
+    p6_all = probs[:, -1]  # (B, Q, T)
+    p1, dom_tok6 = p6_all.max(dim=-1)  # (B, Q)
+
+    if T >= 2:
+        t_idx = torch.arange(T, device=device).view(1, 1, T)
+        # Mask adjacent subword tokens (|t - dom_tok6| <= 1) when enough tokens exist so multi-word
+        # phrases ('dining table', 'hard hat') measure inter-CLASS sharpness rather than subword ties!
+        non_adj = (t_idx - dom_tok6.unsqueeze(-1)).abs() >= 2
+        use_non_adj = (tm.sum(dim=-1) >= 3).view(B, 1, 1) & non_adj
+        other_mask = torch.where(use_non_adj.any(dim=-1, keepdim=True), use_non_adj, t_idx != dom_tok6.unsqueeze(-1))
+        p2 = p6_all.masked_fill(~other_mask, 0.0).max(dim=-1).values
+        sec_ratio6 = (p2 / (p1 + bg_noise_floor)).clamp(0.0, 1.0)
+        sharp6 = ((p1 - p2) / (p1 + p2 + bg_noise_floor)).clamp(0.0, 1.0)
+    else:
+        sec_ratio6 = torch.zeros_like(p1)
+        sharp6 = torch.ones_like(p1)
+
+    # 1. Self-ratio cross-layer confidence trajectory on query q's own dominant token t*(q) (8-D)
+    p_traj = torch.gather(probs, dim=-1, index=dom_tok6[:, None, :, None].expand(B, L, Q, 1)).squeeze(-1)
+    p6 = p_traj[:, -1]
+    denom = p6 + bg_noise_floor
+    p5 = p_traj[:, -2] if L >= 2 else p6
+    p4 = p_traj[:, -3] if L >= 3 else p5
+    p3 = p_traj[:, max(0, L - 4)]
+    p1_l = p_traj[:, 0]
+
+    r56 = torch.tanh(0.85 * (p5 / denom))
+    r46 = torch.tanh(0.85 * (p4 / denom))
+    r36 = torch.tanh(0.85 * (p3 / denom))
+    r16 = torch.tanh(0.85 * (p1_l / denom))
+    r_mean6 = torch.tanh(0.85 * (p_traj.mean(dim=1) / denom))
+    r_prevmax6 = torch.tanh(0.85 * ((p_traj[:, :-1].max(dim=1).values if L >= 2 else p6) / denom))
+
+    # 2. Bounded dimensionless box scale, aspect ratio & multi-step fixed-point convergence (9-D)
+    b6 = boxes[:, -1]
+    area6_norm = torch.tanh((torch.log((b6[..., 2] * b6[..., 3]).clamp(min=1e-6)) + 4.2) / 2.5)
+    ar6_norm = torch.tanh(torch.log((b6[..., 2] / b6[..., 3].clamp(min=1e-4)).clamp(1e-3, 1e3)) / 1.5)
+
+    b5 = boxes[:, -2] if L >= 2 else b6
+    b4 = boxes[:, -3] if L >= 3 else b5
+    b3 = boxes[:, max(0, L - 4)]
+    b1 = boxes[:, 0]
+    nwd56 = paired_nwd_cxcywh(b6, b5, sigma_grid=sigma_grid).clamp(0.0, 1.0)
+    nwd46 = paired_nwd_cxcywh(b6, b4, sigma_grid=sigma_grid).clamp(0.0, 1.0)
+    nwd16 = paired_nwd_cxcywh(b6, b1, sigma_grid=sigma_grid).clamp(0.0, 1.0)
+    iou56 = _paired_iou_cxcywh(b6, b5)
+    iou46 = _paired_iou_cxcywh(b6, b4)
+    iou36 = _paired_iou_cxcywh(b6, b3)
+    if L >= 2:
+        mean_nwd = torch.stack(
+            [paired_nwd_cxcywh(boxes[:, li], boxes[:, li - 1], sigma_grid=sigma_grid).clamp(0.0, 1.0) for li in range(1, L)],
+            dim=1,
+        ).mean(dim=1)
+    else:
+        mean_nwd = torch.ones_like(p6)
+
+    # 3. Token distribution stability KL (1-D)
+    p_pair = probs[:, -2:] if L >= 2 else probs[:, -1:].repeat(1, 2, 1, 1)
+    p_pair = p_pair / p_pair.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    lp_pair = torch.log(p_pair.clamp(min=1e-8))
+    kl56 = (
+        0.5 * ((p_pair[:, 1] * (lp_pair[:, 1] - lp_pair[:, 0])).sum(-1) + (p_pair[:, 0] * (lp_pair[:, 0] - lp_pair[:, 1])).sum(-1))
+    ).clamp(0.0, 2.0)
+
+    # 4. Strictly O(256)-invariant Weyl Gram representation fixed-point stability (4-D)
+    h6 = hidden[:, -1]
+    h5 = hidden[:, -2] if L >= 2 else h6
+    h4 = hidden[:, -3] if L >= 3 else h5
+    h1 = hidden[:, 0]
+    hcos56 = F.cosine_similarity(h6, h5, dim=-1, eps=1e-6).clamp(-1.0, 1.0)
+    hcos46 = F.cosine_similarity(h6, h4, dim=-1, eps=1e-6).clamp(-1.0, 1.0)
+    hcos16 = F.cosine_similarity(h6, h1, dim=-1, eps=1e-6).clamp(-1.0, 1.0)
+    rms6 = torch.sqrt((h6 * h6).mean(dim=-1, keepdim=True) + 1e-6)
+    dh_rel6 = ((h6 - h5) / rms6).clamp(-10.0, 10.0)
+    hstab56 = torch.exp(-torch.sqrt((dh_rel6 * dh_rel6).mean(dim=-1) + 1e-8)).clamp(0.0, 1.0)
+
+    # 5. Same-Concept & Self-Ratio Spatial Competition (4-D, K=180 vs Q=900 invariant!)
+    b6_xy = box_cxcywh_to_xyxy(b6)
+    lt = torch.maximum(b6_xy[:, :, None, :2], b6_xy[:, None, :, :2])
+    rb = torch.minimum(b6_xy[:, :, None, 2:], b6_xy[:, None, :, 2:])
+    wh = (rb - lt).clamp(min=0.0)
+    inter = wh[..., 0] * wh[..., 1]
+    area_xy = (b6_xy[..., 2] - b6_xy[..., 0]).clamp(min=0.0) * (b6_xy[..., 3] - b6_xy[..., 1]).clamp(min=0.0)
+    iou_qq = inter / (area_xy[:, :, None] + area_xy[:, None, :] - inter).clamp(min=1e-6)
+
+    k_act = min(int(top_k_competitors), Q)
+    top_idx = torch.topk(p1, k=k_act, dim=-1).indices
+    active_q = torch.zeros((B, Q), dtype=torch.bool, device=device)
+    active_q.scatter_(1, top_idx, True)
+
+    p6_dist = p6_all / p6_all.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    sqrt_p6 = torch.sqrt(p6_dist.clamp(min=0.0))
+    same_concept = torch.bmm(sqrt_p6, sqrt_p6.transpose(1, 2)) >= 0.55
+
+    p6_t = p6_all.transpose(1, 2)  # (B, T, Q)
+    p_on_qt = torch.gather(p6_t, dim=1, index=dom_tok6.unsqueeze(-1).expand(B, Q, Q))  # (B, Q, Q)
+
+    eye = torch.eye(Q, dtype=torch.bool, device=device).unsqueeze(0)
+    same_valid = same_concept & (~eye) & active_q.unsqueeze(1)
+    q_idx = torch.arange(Q, device=device)
+    p_self = p6.unsqueeze(-1)
+    same_stronger = same_valid & (
+        (p_on_qt > p_self) | ((p_on_qt == p_self) & (q_idx[None, None, :] < q_idx[None, :, None]))
+    )
+
+    dom_iou = iou_qq.masked_fill(~same_stronger, 0.0).max(dim=-1).values
+    same_ov35 = same_valid & (iou_qq >= 0.35)
+    max_nei_p = p_on_qt.masked_fill(~same_ov35, 0.0).max(dim=-1).values
+    dom_ratio_margin = torch.where(
+        same_ov35.any(dim=-1),
+        (p6 - max_nei_p) / (p6 + max_nei_p + bg_noise_floor),
+        torch.ones_like(p6),
+    )
+    crowd_ratio = torch.tanh(0.40 * torch.log1p(p_on_qt.masked_fill(~same_ov35, 0.0).sum(dim=-1) / denom))
+
+    h6_norm = F.normalize(h6, dim=-1, eps=1e-6)
+    cos_qq = torch.bmm(h6_norm, h6_norm.transpose(1, 2)).clamp(-1.0, 1.0)
+    strong_ov = same_stronger & (iou_qq >= 0.35)
+    cos_stronger = cos_qq.masked_fill(~strong_ov, -1.0).max(dim=-1).values
+    cos_stronger = torch.where(strong_ov.any(dim=-1), cos_stronger, torch.zeros_like(cos_stronger))
+
+    return torch.stack(
+        [
+            r56,
+            r46,
+            r36,
+            r16,
+            r_mean6,
+            r_prevmax6,
+            sharp6,
+            sec_ratio6,
+            area6_norm,
+            ar6_norm,
+            nwd56,
+            nwd46,
+            nwd16,
+            iou56,
+            iou46,
+            iou36,
+            mean_nwd,
+            kl56,
+            hcos56,
+            hcos46,
+            hcos16,
+            hstab56,
+            dom_iou,
+            dom_ratio_margin,
+            crowd_ratio,
+            cos_stronger,
+        ],
+        dim=-1,
+    )
+
+
+class SRGeoIoUHead(BaseIoUQualityCalibrator):
+    """Ours: 2,394-Parameter Self-Ratio & O(256)-Invariant 1-to-1 Localization Quality Head.
+
+    Zero 256-D linear projections, zero raw confidence scale shortcut, zero cross-feature LayerNorm
+    distortion, and strictly same-concept spatial duplicate competition.
+    """
+
+    def __init__(self, hidden_dim: int = 36, sigma_grid: float = 0.012, dropout: float = 0.05) -> None:
+        super().__init__(sigma_grid=sigma_grid)
+        self.in_scale = nn.Parameter(torch.ones(26, dtype=torch.float32))
+        self.in_bias = nn.Parameter(torch.zeros(26, dtype=torch.float32))
+        self.net = nn.Sequential(
+            nn.Linear(26, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def get_cal_beta(self) -> torch.Tensor:
+        """Bounded calibration strength beta in (0.0, 0.38), preserving >=0.62 OOD recall floor."""
+        return 0.38 * torch.sigmoid(self.raw_beta)
+
+    def predict_iou(self, traj: DecoderTrajectory) -> torch.Tensor:
+        x26 = extract_self_ratio_26d(traj, sigma_grid=self.sigma_grid)
+        return torch.sigmoid(self.net(x26 * self.in_scale + self.in_bias).squeeze(-1))
+
+
+def stabilize_converged_boxes_l56(
+    traj: DecoderTrajectory,
+    u_hat: torch.Tensor,
+    sigma_grid: float = 0.012,
+    max_blend: float = 0.16,
+) -> torch.Tensor:
+    """0-parameter conservative Layer-5/6 fixed-point box stabilization for high-quality locked queries.
+
+    Returns normalized cxcywh boxes of shape (B, Q, 4). Only dampens tiny final-layer attention
+    jitter when both u_hat > 0.50 and NWD(b5, b6) >= 0.85 & IoU(b5, b6) >= 0.82.
+    """
+    b6 = traj.layer_boxes[:, -1].float().clamp(1e-4, 1.0 - 1e-4)
+    if traj.layer_boxes.shape[1] < 2:
+        return b6
+    b5 = traj.layer_boxes[:, -2].float().clamp(1e-4, 1.0 - 1e-4)
+    nwd56 = paired_nwd_cxcywh(b6, b5, sigma_grid=sigma_grid)
+    iou56 = _paired_iou_cxcywh(b6, b5)
+    locked = ((nwd56 >= 0.85) & (iou56 >= 0.82)).float()
+    w5 = max_blend * ((u_hat.float() - 0.50) / 0.35).clamp(0.0, 1.0) * locked
+    return (1.0 - w5.unsqueeze(-1)) * b6 + w5.unsqueeze(-1) * b5
+
+
 class ContinuousIoUQualityLoss(nn.Module):
     """Continuous 1-to-1 Matched IoU Quality-Focal Loss + IoU-Weighted Pairwise AP Ranking Loss."""
 
@@ -284,7 +548,7 @@ class ContinuousIoUQualityLoss(nn.Module):
         self,
         ranking_weight: float = 0.85,
         smooth_l1_weight: float = 0.50,
-        winner_min_iou: float = 0.25,
+        winner_min_iou: float = 0.45,
     ) -> None:
         super().__init__()
         self.ranking_weight = float(ranking_weight)
